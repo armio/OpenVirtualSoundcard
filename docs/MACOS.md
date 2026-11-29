@@ -874,7 +874,8 @@ Lines worth knowing:
   peers=... io=... gate=... regime=... absorbs=... seed=... late_out=...
   early_in=... silenced=... in_missing=... tx_underruns=...
   min_out_margin=... min_in_margin=...[ non_finite_out=...]`, the margins
-  being the smallest seen since IO started, in frames. `healthy`, or
+  being the smallest seen since IO started, in frames (`none` before the
+  first cycle). `healthy`, or
   `warnings:` and the app's warnings in a few words (`3 late output cycles,
   clock in holdover, 21 s left`). A late packet arrived after its timestamp
   plus the latency: its audio may have been read already. `in_missing` counts

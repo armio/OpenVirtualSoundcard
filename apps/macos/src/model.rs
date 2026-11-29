@@ -304,6 +304,14 @@ impl Model {
         }
     }
 
+    /// The daemon's status, while connected.
+    pub fn status(&self) -> Option<&Status> {
+        match &self.connection {
+            Connection::Up(status) => Some(status),
+            _ => None,
+        }
+    }
+
     /// Whether a change the user accepted restarts the daemon, and audio is
     /// not back yet: the daemon is away, or back with its clock still
     /// locking. After [`RESTART_GRACE`] an outage is news again.

@@ -132,6 +132,16 @@ impl HalStatus {
     }
 }
 
+/// A smallest margin, or `none` before the first cycle measured it (the
+/// field holds `i64::MAX` until then).
+struct Margin(i64);
+
+impl fmt::Display for Margin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0 == i64::MAX { f.write_str("none") } else { write!(f, "{}", self.0) }
+    }
+}
+
 impl fmt::Display for HalStatus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -149,8 +159,8 @@ impl fmt::Display for HalStatus {
             self.silenced_cycles,
             self.input_missing,
             self.tx_underruns,
-            self.min_output_margin,
-            self.min_input_margin,
+            Margin(self.min_output_margin),
+            Margin(self.min_input_margin),
         )?;
         if self.non_finite_out != 0 {
             write!(f, " non_finite_out={}", self.non_finite_out)?;
@@ -288,6 +298,12 @@ mod tests {
             s.to_string(),
             "peers=1 io=2 gate=1 regime=following absorbs=1 seed=3 late_out=0 early_in=0 \
              silenced=0 in_missing=0 tx_underruns=4 min_out_margin=-5 min_in_margin=0"
+        );
+        // A margin no cycle has measured yet reads as none.
+        let unmeasured = HalStatus { min_output_margin: i64::MAX, ..s };
+        assert!(
+            unmeasured.to_string().contains("min_out_margin=none min_in_margin=0"),
+            "{unmeasured}"
         );
         // No IO operation yet: no heartbeat to age.
         assert_eq!(s.io_heartbeat_age, None);

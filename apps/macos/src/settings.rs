@@ -44,6 +44,10 @@ pub fn show(
     let usable = model.usable();
     let (current, edited) = (&form.current, &form.edited);
 
+    // One width for every control, so that they line up: room for an
+    // interface's name, within the window.
+    let wide = (f32::from(window.viewport_size().width) * 0.55 - 40.0).clamp(CONTROL_WIDTH, 340.0);
+
     // Device.
     let name_problem = logic::edited_name_problem(&current.name, &edited.name);
     let help = match name_problem {
@@ -64,12 +68,11 @@ pub fn show(
         "Name",
         Some(help),
         edited.name.trim() != current.name,
-        div().w(px(CONTROL_WIDTH)).child(view.name_input.clone()),
+        div().w(px(wide)).child(view.name_input.clone()),
     );
     let device = widgets::section(p, "Device", None, name);
 
     // The settings that restart the daemon.
-    let wide = (f32::from(window.viewport_size().width) * 0.55 - 40.0).clamp(CONTROL_WIDTH, 340.0);
     let interfaces = &model.interfaces;
     let interface_choices: Vec<(String, String)> =
         logic::interface_choices(interfaces, &[&current.interface, &edited.interface]);
@@ -134,7 +137,7 @@ pub fn show(
         select(
             view,
             Menu::Rate,
-            CONTROL_WIDTH,
+            wide,
             &edited.sample_rate,
             rates,
             |s, v| s.sample_rate = v,
@@ -160,7 +163,7 @@ pub fn show(
         select(
             view,
             Menu::Bits,
-            CONTROL_WIDTH,
+            wide,
             &edited.bits_per_sample,
             bits_choices,
             |s, v| s.bits_per_sample = v,
@@ -186,7 +189,7 @@ pub fn show(
         select(
             view,
             Menu::Rx,
-            CONTROL_WIDTH,
+            wide,
             &edited.rx_channels,
             counts(current.rx_channels),
             |s, v| s.rx_channels = v,
@@ -208,7 +211,7 @@ pub fn show(
         select(
             view,
             Menu::Tx,
-            CONTROL_WIDTH,
+            wide,
             &edited.tx_channels,
             counts(current.tx_channels),
             |s, v| s.tx_channels = v,
@@ -263,7 +266,7 @@ pub fn show(
         select(
             view,
             Menu::Latency,
-            CONTROL_WIDTH,
+            wide,
             &LatencyChoice(edited.latency_ms),
             latencies,
             |s, v| s.latency_ms = v.0,
@@ -390,7 +393,11 @@ fn select<T: Clone + PartialEq + 'static>(
         .pr(px(6.0))
         .rounded(px(CONTROL_RADIUS))
         .bg(if open { p.control_press } else { p.control })
-        .child(div().min_w_0().truncate().child(label))
+        .border_1()
+        .border_color(p.control_edge)
+        // The label's width in pixels, so that a long one ends in an
+        // ellipsis: the button less its padding, gap and chevron.
+        .child(widgets::truncated(label, width - 34.0))
         .child(widgets::chevron(p.text2))
         .when(!enabled, |b| b.opacity(0.45))
         .when(enabled, |b| {

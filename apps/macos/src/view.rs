@@ -373,7 +373,14 @@ impl AppView {
             .on_click(cx.listener(|view, _, window, cx| view.switch_tab(Tab::Status, window, cx)))
     }
 
-    fn header(&self, p: &Palette, now: Instant, width: f32, cx: &mut Context<Self>) -> Div {
+    fn header(
+        &self,
+        p: &Palette,
+        now: Instant,
+        width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let model = &self.model;
         let locked = model.device().is_some_and(|d| d.remote_settings_locked);
         let tab = |id: &'static str, label, which: Tab, badge: crate::model::Badge| {
@@ -394,6 +401,21 @@ impl AppView {
             .bg(p.control)
             .child(tab("tab-status", "Status", Tab::Status, model.status_badge(now)))
             .child(tab("tab-settings", "Settings", Tab::Settings, model.settings_badge()));
+        // The name's width, known in pixels so that a long one ends in an
+        // ellipsis (GPUI 0.2.2 cuts text short only then): what it needs, at
+        // most the room the tabs and the lock's badge leave.
+        let room = (width - 2.0 * GUTTER).max(0.0);
+        let badge = if locked {
+            widgets::text_width("Show lock on", 12.0, FontWeight::MEDIUM, window) + 20.0 + 10.0
+        } else {
+            0.0
+        };
+        let tabs_w = 2.0 * 104.0 + 2.0 + 4.0;
+        let device_name = model.device_name();
+        let name_w = (widgets::text_width(&device_name, theme::HEADING, FontWeight::BOLD, window)
+            + 2.0)
+            .min(room - tabs_w - 16.0 - badge)
+            .max(40.0);
         let name = div()
             .flex_1()
             .min_w_0()
@@ -402,12 +424,13 @@ impl AppView {
             .gap(px(10.0))
             .child(
                 div()
-                    .min_w_0()
+                    .w(px(name_w))
+                    .flex_shrink_0()
                     .truncate()
                     .text_size(px(theme::HEADING))
                     .line_height(px(28.0))
                     .font_weight(FontWeight::BOLD)
-                    .child(model.device_name()),
+                    .child(device_name),
             )
             .when(locked, |d| {
                 d.child(
@@ -428,6 +451,7 @@ impl AppView {
             });
         let subtitle = div()
             .id("subtitle")
+            .w(px(room))
             .text_color(p.text2)
             .truncate()
             .child(model.subtitle(now))
@@ -436,7 +460,6 @@ impl AppView {
         // Audio takes 40 % (180 pt at least) while the others keep 120 pt;
         // when even that does not fit, thirds.
         let gap = 8.0;
-        let room = (width - 2.0 * GUTTER).max(0.0);
         let third = ((room - 2.0 * gap) / 3.0).max(0.0);
         let audio = (room * 0.40).max(180.0).min(room - 2.0 * (120.0 + gap)).max(third);
         let other = ((room - audio - 2.0 * gap) / 2.0).max(0.0);
@@ -461,23 +484,23 @@ impl AppView {
     }
 
     /// What is pinned under the header on both tabs: an outage, a restart,
-    /// a stale status. It never scrolls away.
+    /// a stale status, each in a few words. It never scrolls away; on the
+    /// Status tab the details and what to do come first in the page.
     fn alerts(&self, p: &Palette, now: Instant, cx: &mut Context<Self>) -> Stateful<Div> {
         let model = &self.model;
-        let compact = model.tab == Tab::Settings;
-        // At most 40 % of the window, scrolling beyond: many warnings must
+        let on_settings = model.tab == Tab::Settings;
+        // At most 30 % of the window, scrolling beyond: many warnings must
         // not push the tabs' content and the Settings bar out of it.
         let list = div()
             .id("alerts")
-            .max_h(relative(0.4))
+            .max_h(relative(0.3))
             .overflow_y_scroll()
             .flex_shrink_0()
             .flex()
             .flex_col()
             .gap(px(8.0))
             .px(px(GUTTER))
-            .pt(px(4.0))
-            .pb(px(4.0));
+            .pb(px(12.0));
         if model.restarting(now) {
             // Expected: the user accepted it. Until audio is back, the
             // daemon's own alarms are the restart's.
@@ -502,7 +525,12 @@ impl AppView {
             Connection::Down(problem) => list.child(
                 widgets::notice("down", p, Severity::Urgent, problem.title())
                     .when_some(problem.detail(), |n, detail| {
-                        n.child(widgets::rich_text(&detail, p.text, FontWeight::NORMAL, p))
+                        n.child(widgets::rich_text(
+                            logic::headline(&detail),
+                            p.text,
+                            FontWeight::NORMAL,
+                            p,
+                        ))
                     })
                     .child(self.status_link(p, cx)),
             ),
@@ -522,31 +550,17 @@ impl AppView {
                 if !status.engine_running || !urgent.is_empty() {
                     let mut n = widgets::notice("audio-down", p, Severity::Urgent, "Audio is down");
                     if !status.engine_running {
-                        n = n
-                            .child(widgets::headline("The network engine is not running."))
-                            .when_some(status.engine_error.as_ref(), |n, error| {
-                                n.child(logic::sentence_case(error))
-                            })
-                            .when(!compact, |n| {
-                                n.child(
-                                    "OpenVirtualSoundcard retries on its own. Check the cable and \
-                                     the network interface in Settings.",
-                                )
-                            });
+                        n = n.child(widgets::headline("The network engine is not running."));
                     }
                     for warning in urgent {
-                        n = if compact {
-                            n.child(widgets::rich_text(
-                                logic::headline(warning),
-                                p.text,
-                                SEMIBOLD,
-                                p,
-                            ))
-                        } else {
-                            n.child(self.warning(warning, p, cx))
-                        };
+                        n = n.child(widgets::rich_text(
+                            logic::headline(warning),
+                            p.text,
+                            SEMIBOLD,
+                            p,
+                        ));
                     }
-                    if compact {
+                    if on_settings {
                         n = n.child(self.status_link(p, cx));
                     }
                     list = list.child(n);
@@ -555,6 +569,42 @@ impl AppView {
             }
             Connection::Connecting => list,
         }
+    }
+
+    /// What happened and what to do while audio is down, in full: first in
+    /// the Status tab's page, under the short alert pinned above it.
+    pub fn outage_details(&self, p: &Palette, cx: &mut Context<Self>) -> Option<Div> {
+        let status = self.model.status()?;
+        let (urgent, _) = logic::split_warnings(status);
+        if status.engine_running && urgent.is_empty() {
+            return None;
+        }
+        let mut n = widgets::notice(
+            "audio-down-details",
+            p,
+            Severity::Urgent,
+            "Audio is down: what happened, and what to do",
+        );
+        if !status.engine_running {
+            n = n
+                .child(widgets::headline("The network engine is not running."))
+                .when_some(status.engine_error.as_ref(), |n, error| {
+                    n.child(widgets::rich_text(
+                        &logic::sentence_case(error),
+                        p.text,
+                        FontWeight::NORMAL,
+                        p,
+                    ))
+                })
+                .child(
+                    "OpenVirtualSoundcard retries on its own. Check the cable and the network \
+                     interface in Settings.",
+                );
+        }
+        for warning in urgent {
+            n = n.child(div().pt(px(4.0)).child(self.warning(warning, p, cx)));
+        }
+        Some(n)
     }
 
     /// The question before edits not applied are dropped.
@@ -616,7 +666,7 @@ impl Render for AppView {
             Tab::Status => &self.scroll_status,
             Tab::Settings => &self.scroll_settings,
         };
-        let header = self.header(p, now, width, cx);
+        let header = self.header(p, now, width, window, cx);
         let alerts = if self.model.has_alerts(now) { Some(self.alerts(p, now, cx)) } else { None };
         let footer = if tab == Tab::Settings && self.model.form.is_some() {
             Some(settings::action_bar(self, p, now, cx))
@@ -669,8 +719,18 @@ impl Render for AppView {
             .font_family(theme::sans())
             .text_size(px(theme::BODY))
             .line_height(px(18.0))
-            .child(header)
-            .children(alerts)
+            // The pinned area, with a hairline under it, as macOS draws a
+            // toolbar: the page scrolls under that edge.
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .border_b_1()
+                    .border_color(p.separator)
+                    .child(header)
+                    .children(alerts),
+            )
             .child(
                 div()
                     .id(match tab {

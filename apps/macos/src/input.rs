@@ -700,6 +700,16 @@ impl Render for TextInput {
                     .rounded(px(theme::CONTROL_RADIUS))
                     .border(px(if self.problem || focused { 2.0 } else { 1.0 }))
                     .border_color(edge)
+                    // Focused, a ring around it too, as macOS draws one: it
+                    // must not be mistaken for the field at rest.
+                    .when(focused && !self.problem, |f| {
+                        f.shadow(vec![gpui::BoxShadow {
+                            color: p.focus.fade(0.35).into(),
+                            offset: point(px(0.0), px(0.0)),
+                            blur_radius: px(0.0),
+                            spread_radius: px(3.0),
+                        }])
+                    })
                     .overflow_hidden()
                     .line_height(px(18.0))
                     .when(!self.enabled, |f| f.opacity(0.45))

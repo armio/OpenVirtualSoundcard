@@ -175,6 +175,9 @@ pub fn section(
                 .items_center()
                 .justify_between()
                 .gap(px(12.0))
+                // The chip's height, with or without one: cards side by
+                // side line up.
+                .h(px(22.0))
                 .child(
                     div()
                         .flex_shrink_0()
@@ -312,6 +315,8 @@ pub fn button(
     let (bg, hover, text) = match (kind, enabled) {
         (Kind::Primary, true) => (p.accent, p.accent_hover, WHITE),
         (Kind::Destructive, true) => (p.urgent, p.urgent_hover, WHITE),
+        // Disabled: the plain button, its words faint.
+        (_, false) => (p.control, p.control, p.text3),
         _ => (p.control, p.control_hover, p.text),
     };
     let press = if kind == Kind::Plain { p.control_press } else { hover };
@@ -326,9 +331,9 @@ pub fn button(
         .px(px(14.0))
         .rounded(px(CONTROL_RADIUS))
         .bg(bg)
+        .when(kind == Kind::Plain || !enabled, |b| b.border_1().border_color(p.control_edge))
         .text_color(text)
         .when(kind != Kind::Plain && enabled, |b| b.font_weight(FontWeight::MEDIUM))
-        .when(!enabled, |b| b.opacity(0.45))
         .when(enabled, |b| {
             b.cursor_pointer().hover(move |s| s.bg(hover)).active(move |s| s.bg(press))
         })
@@ -359,6 +364,8 @@ pub fn tile(
         light => mark(light, mark_size, p).into_any_element(),
     };
     let detail = lamp.detail.clone();
+    // The width beside the mark: the edges, the padding, the mark, the gap.
+    let text_w = (width - 2.0 - 28.0 - mark_size - 9.0).max(0.0);
     div()
         .id(id)
         .flex_shrink_0()
@@ -387,6 +394,7 @@ pub fn tile(
                         .text_size(px(SMALL))
                         .line_height(px(14.0))
                         .text_color(text2)
+                        .w(px(text_w))
                         .truncate()
                         .child(title),
                 )
@@ -396,6 +404,7 @@ pub fn tile(
                         .line_height(px(if large { 27.0 } else { 24.0 }))
                         .font_weight(SEMIBOLD)
                         .text_color(text)
+                        .w(px(text_w))
                         .truncate()
                         .child(lamp.word.clone()),
                 )
@@ -404,6 +413,7 @@ pub fn tile(
                         .text_size(px(12.0))
                         .line_height(px(16.0))
                         .text_color(text2)
+                        .w(px(text_w))
                         .truncate()
                         .child(lamp.note.clone()),
                 ),
@@ -457,25 +467,24 @@ pub fn rows(p: &Palette, name_width: Pixels, rows: Vec<(&'static str, AnyElement
 
 /// The width of the longest of `names` at the body size, for [`rows`].
 pub fn names_width(names: &[&str], window: &Window) -> Pixels {
-    let font_size = px(BODY);
-    names
+    let widest = names
         .iter()
-        .map(|name| {
-            let run = TextRun {
-                len: name.len(),
-                font: font(theme::SANS),
-                color: Hsla::default(),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            window
-                .text_system()
-                .shape_line((*name).to_owned().into(), font_size, &[run], None)
-                .width
-        })
-        .fold(px(40.0), |a, b| a.max(b))
-        + px(4.0)
+        .map(|name| text_width(name, BODY, FontWeight::NORMAL, window))
+        .fold(40.0, f32::max);
+    px(widest + 4.0)
+}
+
+/// How wide `text` is on one line in the system font at `size`.
+pub fn text_width(text: &str, size: f32, weight: FontWeight, window: &Window) -> f32 {
+    let run = TextRun {
+        len: text.len(),
+        font: Font { weight, ..font(theme::SANS) },
+        color: Hsla::default(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    f32::from(window.text_system().shape_line(text.to_owned().into(), px(size), &[run], None).width)
 }
 
 /// How wide a table column is.
@@ -486,27 +495,25 @@ pub enum Width {
     Share(f32),
 }
 
-/// A table at the card's full width: column titles, then rows with stripes
-/// across the card. Cells should truncate, so that a long value never
-/// pushes the others.
-pub fn table(p: &Palette, columns: &[(&'static str, Width)], rows: Vec<Vec<AnyElement>>) -> Div {
-    let cell = |width: Width| {
-        let mut cell = div().h_full().flex().items_center().overflow_hidden();
-        match width {
-            Width::Fixed(w) => cell = cell.w(px(w)).flex_shrink_0(),
-            Width::Share(s) => {
-                cell = cell.min_w_0().flex_basis(px(0.0));
-                cell.style().flex_grow = Some(s);
-                cell.style().flex_shrink = Some(1.0);
-            }
-        }
-        cell
-    };
-    let row = || div().flex().gap(px(10.0)).px(px(6.0)).w_full();
-    let header =
-        row().h(px(20.0)).children(columns.iter().map(|(title, width)| {
-            cell(*width).text_size(px(SMALL)).text_color(p.text2).child(*title)
-        }));
+/// A table `width` wide (the card's inside): column titles, then rows with
+/// stripes across the card. Each cell has its width in pixels: GPUI 0.2.2
+/// cuts text short with an ellipsis only where its width is known from
+/// the start. Cells should truncate (see [`truncated`]), so that a long
+/// value never pushes the others.
+pub fn table(
+    p: &Palette,
+    width: f32,
+    columns: &[(&'static str, Width)],
+    rows: Vec<Vec<AnyElement>>,
+) -> Div {
+    let (gap, pad) = (10.0, 6.0);
+    let widths = column_widths(width - 2.0 * pad, gap, columns);
+    let cell =
+        |w: f32| div().w(px(w)).flex_shrink_0().h_full().flex().items_center().overflow_hidden();
+    let row = || div().flex().gap(px(gap)).px(px(pad)).w_full();
+    let header = row().h(px(20.0)).children(columns.iter().zip(&widths).map(|((title, _), w)| {
+        cell(*w).text_size(px(SMALL)).text_color(p.text2).child(truncated(*title, *w))
+    }));
     div().flex().flex_col().w_full().child(header).children(rows.into_iter().enumerate().map(
         |(i, cells)| {
             row()
@@ -514,13 +521,32 @@ pub fn table(p: &Palette, columns: &[(&'static str, Width)], rows: Vec<Vec<AnyEl
                 .rounded(px(6.0))
                 .when(i % 2 == 1, |r| r.bg(p.stripe))
                 .children(
-                    cells
-                        .into_iter()
-                        .zip(columns)
-                        .map(|(content, (_, width))| cell(*width).child(content)),
+                    cells.into_iter().zip(&widths).map(|(content, w)| cell(*w).child(content)),
                 )
         },
     ))
+}
+
+/// The columns' widths in `width`, with `gap` between them: the fixed ones,
+/// then the rest shared.
+pub fn column_widths(width: f32, gap: f32, columns: &[(&str, Width)]) -> Vec<f32> {
+    let fixed: f32 =
+        columns.iter().map(|(_, w)| if let Width::Fixed(f) = w { *f } else { 0.0 }).sum();
+    let shares: f32 =
+        columns.iter().map(|(_, w)| if let Width::Share(s) = w { *s } else { 0.0 }).sum();
+    let free = (width - fixed - gap * (columns.len().saturating_sub(1)) as f32).max(0.0);
+    columns
+        .iter()
+        .map(|(_, w)| match w {
+            Width::Fixed(f) => *f,
+            Width::Share(s) => (free * s / shares.max(f32::EPSILON)).floor(),
+        })
+        .collect()
+}
+
+/// `text` on one line `width` wide, cut short with an ellipsis if longer.
+pub fn truncated(text: impl Into<SharedString>, width: f32) -> Div {
+    div().w(px(width.max(0.0))).truncate().child(text.into())
 }
 
 /// Two cards side by side in a wide window, or one under the other.

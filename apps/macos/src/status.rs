@@ -29,6 +29,17 @@ pub fn show(
         return empty_state(view, p, now, cx).into_any_element();
     };
     let mut page = div().w_full().flex().flex_col();
+    // The inside of a card at the full width: the window, its gutters, the
+    // card's edges and padding.
+    let card_inner = (f32::from(window.viewport_size().width)
+        - 2.0 * theme::GUTTER
+        - 2.0
+        - 2.0 * theme::CARD_PAD)
+        .max(0.0);
+    // Audio down: the details, under the short alert pinned above.
+    if let Some(details) = view.outage_details(p, cx) {
+        page = page.child(div().pt(px(theme::SECTION_GAP - 6.0)).child(details));
+    }
     let (_, other) = logic::split_warnings(status);
     let (problems, news) = logic::problems_and_news(other);
     if !problems.is_empty() {
@@ -48,14 +59,14 @@ pub fn show(
             p,
             "Receive channels",
             Some((light, summary)),
-            rx_table(device, p),
+            rx_table(device, p, card_inner),
         ));
         let (light, summary) = logic::tx_summary(device);
         page = page.child(widgets::section(
             p,
             "Transmit channels",
             Some((light, summary)),
-            tx_table(device, p),
+            tx_table(device, p, card_inner),
         ));
         if let Some(r) = &device.redundancy {
             page = page.child(networks_section(device, r, p, window));
@@ -158,7 +169,7 @@ fn empty_state(view: &AppView, p: &Palette, now: Instant, cx: &mut Context<AppVi
     }
 }
 
-fn rx_table(device: &DeviceStatus, p: &Palette) -> AnyElement {
+fn rx_table(device: &DeviceStatus, p: &Palette, width: f32) -> AnyElement {
     if device.rx_channels.is_empty() {
         return div().text_color(p.text2).child("No receive channels.").into_any_element();
     }
@@ -203,15 +214,15 @@ fn rx_table(device: &DeviceStatus, p: &Palette) -> AnyElement {
             ]
         })
         .collect();
-    widgets::table(p, &columns, rows).into_any_element()
+    widgets::table(p, width, &columns, rows).into_any_element()
 }
 
 /// A table cell's text, cut short with an ellipsis.
 fn cell(text: impl Into<SharedString>, color: Color) -> AnyElement {
-    div().min_w_0().truncate().text_color(color).child(text.into()).into_any_element()
+    div().w_full().min_w_0().truncate().text_color(color).child(text.into()).into_any_element()
 }
 
-fn tx_table(device: &DeviceStatus, p: &Palette) -> AnyElement {
+fn tx_table(device: &DeviceStatus, p: &Palette, width: f32) -> AnyElement {
     if device.tx_flows.is_empty() {
         return div()
             .text_color(p.text2)
@@ -234,7 +245,7 @@ fn tx_table(device: &DeviceStatus, p: &Palette) -> AnyElement {
             ]
         })
         .collect();
-    widgets::table(p, &columns, rows).into_any_element()
+    widgets::table(p, width, &columns, rows).into_any_element()
 }
 
 /// A value in name and value rows.
@@ -244,11 +255,16 @@ fn value(text: impl Into<SharedString>, color: Color) -> AnyElement {
 
 /// A number in name and value rows: monospaced, so that it does not jump.
 fn number(text: impl Into<SharedString>, color: Color) -> AnyElement {
+    let text = text.into();
+    // No value: the dash of the other rows, not Menlo's.
+    if text.as_ref() == logic::NONE {
+        return value(text, color);
+    }
     div()
         .font_family(theme::mono())
         .text_size(px(12.0))
         .text_color(color)
-        .child(text.into())
+        .child(text)
         .into_any_element()
 }
 
