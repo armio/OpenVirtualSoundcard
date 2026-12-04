@@ -196,6 +196,16 @@ pub struct PacketCounts {
     /// from a daemon before it.
     #[serde(default)]
     pub rx_lost: u64,
+    /// The time within which 99.9 % of the received packets arrived after
+    /// their timestamp, in µs: about the least receive latency that plays
+    /// them. `None` before any packet could be timed, and from a daemon
+    /// before it.
+    #[serde(default)]
+    pub rx_arrival_p999_us: Option<u64>,
+    /// The latest a received packet arrived after its timestamp, in µs.
+    /// `None` like [`Self::rx_arrival_p999_us`].
+    #[serde(default)]
+    pub rx_arrival_max_us: Option<u64>,
 }
 
 /// The media clock.
@@ -458,6 +468,7 @@ mod tests {
         let counts: PacketCounts =
             decode_line(r#"{"tx":1,"tx_underruns":2,"rx":3,"rx_late":4}"#).unwrap();
         assert_eq!(counts.rx_lost, 0);
+        assert_eq!((counts.rx_arrival_p999_us, counts.rx_arrival_max_us), (None, None));
 
         // A newer daemon's status reads back whole, and its new fields are
         // extra keys that an older app's decoder skips.

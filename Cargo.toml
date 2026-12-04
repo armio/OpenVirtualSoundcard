@@ -54,3 +54,8 @@ all = { level = "warn", priority = -1 }
 
 [profile.release]
 debug = 1
+# Cross-crate inlining (the audio hot paths call into ovsc-proto, ovsc-shm
+# and ovsc-clock). panic stays "unwind": the engine and the HAL plugin
+# catch panics.
+lto = "thin"
+codegen-units = 1

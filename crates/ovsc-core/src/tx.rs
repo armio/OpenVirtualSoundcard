@@ -31,6 +31,10 @@ use crate::state::{Counters, Shared};
 
 /// Unicast flows without keepalives for this long are dropped.
 const KEEPALIVE_TIMEOUT_NS: u64 = 4_000_000_000;
+/// How often the transmit thread reads the keepalives receivers send. Far
+/// below [`KEEPALIVE_TIMEOUT_NS`], and rare enough that the thread does not
+/// spend a `recv` per flow on every packet it sends.
+const KEEPALIVE_READ_NS: u64 = 100_000_000;
 /// Largest UDP payload we send.
 const MAX_DATAGRAM: usize = 1472;
 /// Longest the transmit thread sleeps, so it sees commands and keepalives
@@ -304,6 +308,8 @@ fn engine(
     let mut scratch = [0u8; 64];
     // Local time (ovsc_clock::local_now_ns) of the next wake-up.
     let mut wake_ns = local_now_ns() + 10_000_000;
+    // Local time keepalives were last read.
+    let mut keepalives_read_ns = 0;
 
     // Nothing in this loop logs: a log write is file I/O that can block
     // every flow. Problems go to `counters`, which flow control reports.
@@ -361,27 +367,12 @@ fn engine(
         let local = local_now_ns();
         let now = ns_to_samples(snap.media_ns_at(local), rate);
         let mut next_due: Option<u64> = None;
+        let read_keepalives = local.saturating_sub(keepalives_read_ns) >= KEEPALIVE_READ_NS;
+        if read_keepalives {
+            keepalives_read_ns = local;
+        }
 
         for flow in flows.iter_mut().filter(|f| !f.expired) {
-            // Anything the receiver sends us counts as a keepalive.
-            loop {
-                match flow.socket.recv(&mut scratch) {
-                    Ok(_) => flow.last_heard_ns = local,
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                    // An earlier packet bounced (ICMP: port or host
-                    // unreachable), reported on whichever call comes next.
-                    Err(e) => {
-                        count_send_error(counters, &e);
-                        break;
-                    }
-                }
-            }
-            if flow.unicast && local.saturating_sub(flow.last_heard_ns) > KEEPALIVE_TIMEOUT_NS {
-                flow.expired = true;
-                expiries.report(flow.id, flow.generation);
-                continue;
-            }
-
             let plan = plan(now, flow.next_ts, guard, flow.fpp, window, backward);
             if plan.restarted {
                 if flow.next_ts.is_some() {
@@ -399,6 +390,34 @@ fn engine(
             }
             flow.next_ts = Some(ts);
             next_due = Some(next_due.map_or(ts + guard, |d: u64| d.min(ts + guard)));
+        }
+
+        // Keepalives are read after the due packets are sent, and only every
+        // KEEPALIVE_READ_NS. A flow expires only right after its socket was
+        // read, so keepalives that queued while the thread was not sending
+        // (no clock) count before the flow is judged silent; it may send
+        // for up to KEEPALIVE_READ_NS past the timeout, against seconds.
+        if read_keepalives {
+            for flow in flows.iter_mut().filter(|f| !f.expired) {
+                // Anything the receiver sends us counts as a keepalive.
+                loop {
+                    match flow.socket.recv(&mut scratch) {
+                        Ok(_) => flow.last_heard_ns = local,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        // An earlier packet bounced (ICMP: port or host
+                        // unreachable), reported on whichever call comes
+                        // next.
+                        Err(e) => {
+                            count_send_error(counters, &e);
+                            break;
+                        }
+                    }
+                }
+                if flow.unicast && local.saturating_sub(flow.last_heard_ns) > KEEPALIVE_TIMEOUT_NS {
+                    flow.expired = true;
+                    expiries.report(flow.id, flow.generation);
+                }
+            }
         }
 
         // An absolute deadline: on macOS the thread waits for it with

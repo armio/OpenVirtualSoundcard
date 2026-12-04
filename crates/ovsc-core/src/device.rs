@@ -128,6 +128,13 @@ pub struct DeviceStats {
     pub rx_packets: u64,
     /// Received packets that were already older than the receive latency.
     pub rx_late_packets: u64,
+    /// The time within which 99.9 % of the received packets arrived after
+    /// their timestamp, in µs (to 0.25 ms; past 40 ms, the latest): about
+    /// the least receive latency that plays them. `None` until a packet
+    /// arrived while the media clock had a time.
+    pub rx_arrival_p999_us: Option<u64>,
+    /// The latest a received packet arrived after its timestamp, in µs.
+    pub rx_arrival_max_us: Option<u64>,
     /// Audio packets the network stack refused to send or reported
     /// undeliverable.
     pub tx_send_errors: u64,
@@ -699,6 +706,8 @@ fn stats(shared: &Shared) -> DeviceStats {
         tx_underruns: c.tx_underruns.load(Ordering::Relaxed),
         rx_packets: c.rx_packets.load(Ordering::Relaxed),
         rx_late_packets: c.rx_late_packets.load(Ordering::Relaxed),
+        rx_arrival_p999_us: c.rx_arrival.quantile_us(0.999),
+        rx_arrival_max_us: c.rx_arrival.max_us(),
         tx_send_errors: c.tx_send_errors.load(Ordering::Relaxed),
         tx_last_send_error: c.tx_last_send_error.load(Ordering::Relaxed),
         tx_late_packets: c.tx_late_packets.load(Ordering::Relaxed),

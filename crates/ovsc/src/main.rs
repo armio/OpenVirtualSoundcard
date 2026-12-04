@@ -269,7 +269,7 @@ pub(crate) fn status_line(device: &Device, clock: &MediaClock) -> String {
     let receiving = rx.iter().filter(|c| c.status.is_receiving()).count();
     let subscribed = rx.iter().filter(|c| c.subscription.is_some()).count();
     let stats = device.stats();
-    format!(
+    let mut line = format!(
         "clock {:?}; receiving {receiving}/{subscribed} subscribed channels; {} transmit flows; \
          packets: tx {} ({} underruns), rx {} ({} late)",
         clock.status().state,
@@ -278,7 +278,15 @@ pub(crate) fn status_line(device: &Device, clock: &MediaClock) -> String {
         stats.tx_underruns,
         stats.rx_packets,
         stats.rx_late_packets
-    )
+    );
+    if let (Some(p999), Some(max)) = (stats.rx_arrival_p999_us, stats.rx_arrival_max_us) {
+        line.push_str(&format!(
+            "; rx arrival: 99.9 % within {:.2} ms, latest {:.2} ms",
+            p999 as f64 / 1e3,
+            max as f64 / 1e3
+        ));
+    }
+    line
 }
 
 /// Logs when the clock locks or loses its master.
