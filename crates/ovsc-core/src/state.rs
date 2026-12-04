@@ -101,8 +101,9 @@ pub struct Counters {
     /// Received packets older than the receive latency on arrival.
     pub rx_late_packets: AtomicU64,
     /// How long received audio packets took from their timestamp to their
-    /// arrival, over all receive flows since the device started: what
-    /// receive latency would have played them all.
+    /// arrival, less any extra latency their transmitter demands, over all
+    /// receive flows since the device started: what receive latency would
+    /// have played them all.
     pub rx_arrival: ArrivalHistogram,
     /// Audio packets the network stack refused to send (a full queue,
     /// no route, ...) or reported undeliverable (ICMP host or port
@@ -149,7 +150,9 @@ pub struct Counters {
 
 /// How many received packets arrived within each 0.25 ms of their
 /// timestamp, up to [`ArrivalHistogram::RANGE_US`], plus the latest arrival:
-/// what receive latency the network needs. One relaxed increment per packet.
+/// what receive latency the network needs. A few relaxed atomics per packet.
+/// Arrivals of [`ArrivalHistogram::IGNORED_US`] or more are a clock step or
+/// a restarted transmitter, not the network, and are left out.
 #[derive(Debug)]
 pub struct ArrivalHistogram {
     buckets: [AtomicU64; ArrivalHistogram::BUCKETS + 1],
@@ -168,41 +171,48 @@ impl ArrivalHistogram {
     /// The arrivals the buckets tell apart: up to the longest latency, 40 ms.
     /// Later ones share one last bucket.
     pub const RANGE_US: u64 = 40_000;
+    /// Arrivals left out: no network delays a packet this long.
+    pub const IGNORED_US: u64 = 1_000_000;
     const BUCKETS: usize = (Self::RANGE_US / Self::BUCKET_US) as usize;
 
     /// Counts a packet that arrived `samples` after its timestamp at
     /// `sample_rate`.
     pub fn record(&self, samples: u64, sample_rate: u32) {
         let us = samples.saturating_mul(1_000_000) / u64::from(sample_rate.max(1));
+        if us >= Self::IGNORED_US {
+            return;
+        }
         let bucket = ((us / Self::BUCKET_US) as usize).min(Self::BUCKETS);
         self.buckets[bucket].fetch_add(1, Ordering::Relaxed);
         self.max_us.fetch_max(us, Ordering::Relaxed);
     }
 
-    /// The latest arrival, in µs; 0 before any packet.
-    pub fn max_us(&self) -> u64 {
-        self.max_us.load(Ordering::Relaxed)
+    /// The latest arrival, in µs; `None` before any packet was counted.
+    pub fn max_us(&self) -> Option<u64> {
+        self.quantile_us(1.0).map(|_| self.max_us.load(Ordering::Relaxed))
     }
 
     /// The arrival, in µs (rounded up to the end of its bucket), within
-    /// which the fraction `q` (0 to 1) of the packets arrived; 0 before any
-    /// packet. Past [`Self::RANGE_US`] it is the latest arrival.
-    pub fn quantile_us(&self, q: f64) -> u64 {
+    /// which the fraction `q` (0 to 1) of the packets arrived; `None` before
+    /// any packet was counted. Past [`Self::RANGE_US`] it is the latest
+    /// arrival. Not for real-time threads: it allocates.
+    pub fn quantile_us(&self, q: f64) -> Option<u64> {
         let counts: Vec<u64> = self.buckets.iter().map(|b| b.load(Ordering::Relaxed)).collect();
         let total: u64 = counts.iter().sum();
         if total == 0 {
-            return 0;
+            return None;
         }
+        let max = self.max_us.load(Ordering::Relaxed);
         let want = ((total as f64 * q.clamp(0.0, 1.0)).ceil() as u64).max(1);
         let mut seen = 0;
         for (i, &n) in counts.iter().enumerate() {
             seen += n;
             if seen >= want {
                 let end = (i as u64 + 1) * Self::BUCKET_US;
-                return if i == Self::BUCKETS { self.max_us() } else { end.min(self.max_us()) };
+                return Some(if i == Self::BUCKETS { max } else { end.min(max) });
             }
         }
-        self.max_us()
+        Some(max)
     }
 }
 
@@ -571,7 +581,7 @@ mod tests {
     #[test]
     fn arrival_quantiles() {
         let h = ArrivalHistogram::default();
-        assert_eq!((h.quantile_us(0.999), h.max_us()), (0, 0));
+        assert_eq!((h.quantile_us(0.999), h.max_us()), (None, None));
         // 998 packets 1 ms after their timestamp (48 samples at 48 kHz),
         // one at 7.1 ms, one at 60 ms.
         for _ in 0..998 {
@@ -580,19 +590,22 @@ mod tests {
         h.record(341, 48_000);
         h.record(2_880, 48_000);
         // 1 ms is in the 1.0–1.25 ms bucket.
-        assert_eq!(h.quantile_us(0.5), 1_250);
-        assert_eq!(h.quantile_us(0.998), 1_250);
+        assert_eq!(h.quantile_us(0.5), Some(1_250));
+        assert_eq!(h.quantile_us(0.998), Some(1_250));
         // The 999th packet: the end of the 7.0–7.25 ms bucket.
-        assert_eq!(h.quantile_us(0.999), 7_250);
+        assert_eq!(h.quantile_us(0.999), Some(7_250));
         // The last, past the buckets' range: the latest arrival.
-        assert_eq!(h.quantile_us(1.0), 60_000);
-        assert_eq!(h.max_us(), 60_000);
+        assert_eq!(h.quantile_us(1.0), Some(60_000));
+        assert_eq!(h.max_us(), Some(60_000));
+        // A clock step's 2 s is left out.
+        h.record(96_000, 48_000);
+        assert_eq!(h.max_us(), Some(60_000));
     }
 
     #[test]
     fn a_quantile_is_never_past_the_latest_arrival() {
         let h = ArrivalHistogram::default();
         h.record(10, 48_000); // 208 µs, in the first bucket
-        assert_eq!(h.quantile_us(0.999), 208);
+        assert_eq!(h.quantile_us(0.999), Some(208));
     }
 }

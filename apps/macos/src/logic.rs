@@ -423,9 +423,9 @@ pub fn ppm_label(ppm: f64) -> String {
 }
 
 /// How long received packets took to arrive, from µs: `1.25 ms`, or `—`
-/// before any packet arrived.
-pub fn arrival_label(us: u64, received: u64) -> String {
-    if received == 0 { "—".into() } else { format!("{:.2} ms", us as f64 / 1000.0) }
+/// when unknown (no packet timed yet, or a daemon that does not say).
+pub fn arrival_label(us: Option<u64>) -> String {
+    us.map_or_else(|| "—".into(), |us| format!("{:.2} ms", us as f64 / 1000.0))
 }
 
 /// A count with thousands separators: `1,234,567`.
@@ -909,8 +909,8 @@ mod tests {
         assert_eq!(count_label(999), "999");
         assert_eq!(count_label(1_000), "1,000");
         assert_eq!(count_label(1_234_567), "1,234,567");
-        assert_eq!(arrival_label(0, 0), "—");
-        assert_eq!(arrival_label(1_250, 10), "1.25 ms");
+        assert_eq!(arrival_label(None), "—");
+        assert_eq!(arrival_label(Some(1_250)), "1.25 ms");
         assert_eq!(channels_label(&[1, 2, 3, 4]), "1–4");
         assert_eq!(channels_label(&[1, 0, 3, 4, 7]), "1, 3–4, 7");
         assert_eq!(channels_label(&[0, 0]), "none");

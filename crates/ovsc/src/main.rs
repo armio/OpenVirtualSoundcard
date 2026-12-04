@@ -279,11 +279,11 @@ pub(crate) fn status_line(device: &Device, clock: &MediaClock) -> String {
         stats.rx_packets,
         stats.rx_late_packets
     );
-    if stats.rx_packets > 0 {
+    if let (Some(p999), Some(max)) = (stats.rx_arrival_p999_us, stats.rx_arrival_max_us) {
         line.push_str(&format!(
             "; rx arrival: 99.9 % within {:.2} ms, latest {:.2} ms",
-            stats.rx_arrival_p999_us as f64 / 1e3,
-            stats.rx_arrival_max_us as f64 / 1e3
+            p999 as f64 / 1e3,
+            max as f64 / 1e3
         ));
     }
     line

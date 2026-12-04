@@ -373,15 +373,6 @@ fn engine(
         }
 
         for flow in flows.iter_mut().filter(|f| !f.expired) {
-            // Keepalives are read after the due packets are sent (below),
-            // and only every KEEPALIVE_READ_NS: what a flow last heard is
-            // then at most that much older, against a timeout of seconds.
-            if flow.unicast && local.saturating_sub(flow.last_heard_ns) > KEEPALIVE_TIMEOUT_NS {
-                flow.expired = true;
-                expiries.report(flow.id, flow.generation);
-                continue;
-            }
-
             let plan = plan(now, flow.next_ts, guard, flow.fpp, window, backward);
             if plan.restarted {
                 if flow.next_ts.is_some() {
@@ -401,6 +392,11 @@ fn engine(
             next_due = Some(next_due.map_or(ts + guard, |d: u64| d.min(ts + guard)));
         }
 
+        // Keepalives are read after the due packets are sent, and only every
+        // KEEPALIVE_READ_NS. A flow expires only right after its socket was
+        // read, so keepalives that queued while the thread was not sending
+        // (no clock) count before the flow is judged silent; it may send
+        // for up to KEEPALIVE_READ_NS past the timeout, against seconds.
         if read_keepalives {
             for flow in flows.iter_mut().filter(|f| !f.expired) {
                 // Anything the receiver sends us counts as a keepalive.
@@ -416,6 +412,10 @@ fn engine(
                             break;
                         }
                     }
+                }
+                if flow.unicast && local.saturating_sub(flow.last_heard_ns) > KEEPALIVE_TIMEOUT_NS {
+                    flow.expired = true;
+                    expiries.report(flow.id, flow.generation);
                 }
             }
         }

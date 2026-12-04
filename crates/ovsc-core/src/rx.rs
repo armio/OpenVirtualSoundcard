@@ -2064,12 +2064,15 @@ impl Receiver {
             // so the packet must be here by then.
             let arrival = now.saturating_sub(ts);
             stats.max_arrival.fetch_max(arrival.min(u64::from(u32::MAX)) as u32, Ordering::Relaxed);
-            counters.rx_arrival.record(arrival, p.sample_rate);
+            // Less what the transmitter demands beyond our latency: the
+            // latency of our own that this packet needed.
+            counters.rx_arrival.record(arrival.saturating_sub(p.offset), p.sample_rate);
             if arrival > p.latency {
-                counters.rx_late_packets.fetch_add(1, Ordering::Relaxed);
-                stats.late_packets.fetch_add(1, Ordering::Relaxed);
+                // How late, before the count that the report reads.
                 let past = (arrival - p.latency).min(u64::from(u32::MAX)) as u32;
                 stats.max_late.fetch_max(past, Ordering::Relaxed);
+                counters.rx_late_packets.fetch_add(1, Ordering::Relaxed);
+                stats.late_packets.fetch_add(1, Ordering::Relaxed);
             }
             // Stamped in our future: the transmitter's clock is ahead of
             // ours, which delays its audio by as much.
@@ -2519,9 +2522,25 @@ mod tests {
         // The on-time packet and the late one (~208 ms at 48 kHz) are in
         // the device's histogram, the late one past its range.
         let h = &t.counters.rx_arrival;
-        assert!(h.quantile_us(0.5) <= 3_000, "{}", h.quantile_us(0.5));
-        assert!(h.max_us() >= 200_000, "{}", h.max_us());
+        assert!(h.quantile_us(0.5).unwrap() <= 3_000, "{:?}", h.quantile_us(0.5));
+        assert!(h.max_us().unwrap() >= 200_000, "{:?}", h.max_us());
         assert_eq!(h.quantile_us(1.0), h.max_us());
+    }
+
+    /// The arrival histogram measures the latency of our own a packet
+    /// needs: less what its transmitter demands beyond it.
+    #[test]
+    fn arrivals_are_counted_against_our_own_latency() {
+        // Plays at 480 + 960 samples: the transmitter demands 30 ms.
+        let mut t = test_rx(1, 12, 960);
+        let src = from(TX, 5000);
+        let now = t.now();
+        // 1 200 samples (25 ms) old: on time for the flow, and 240 samples
+        // (5 ms) of our own latency.
+        t.send(src, 1, now - 1_200, 1);
+        assert_eq!(get(&t.stats.late_packets), 0);
+        let max = t.counters.rx_arrival.max_us().unwrap();
+        assert!((5_000..=6_000).contains(&max), "{max}");
     }
 
     /// A flow that needs more latency than ours plays that much later.

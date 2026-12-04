@@ -130,10 +130,11 @@ pub struct DeviceStats {
     pub rx_late_packets: u64,
     /// The time within which 99.9 % of the received packets arrived after
     /// their timestamp, in µs (to 0.25 ms; past 40 ms, the latest): about
-    /// the least receive latency that plays them. 0 before any packet.
-    pub rx_arrival_p999_us: u64,
+    /// the least receive latency that plays them. `None` until a packet
+    /// arrived while the media clock had a time.
+    pub rx_arrival_p999_us: Option<u64>,
     /// The latest a received packet arrived after its timestamp, in µs.
-    pub rx_arrival_max_us: u64,
+    pub rx_arrival_max_us: Option<u64>,
     /// Audio packets the network stack refused to send or reported
     /// undeliverable.
     pub tx_send_errors: u64,
