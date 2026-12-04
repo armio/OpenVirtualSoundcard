@@ -422,6 +422,12 @@ pub fn ppm_label(ppm: f64) -> String {
     format!("{ppm:+.3} ppm")
 }
 
+/// How long received packets took to arrive, from µs: `1.25 ms`, or `—`
+/// before any packet arrived.
+pub fn arrival_label(us: u64, received: u64) -> String {
+    if received == 0 { "—".into() } else { format!("{:.2} ms", us as f64 / 1000.0) }
+}
+
 /// A count with thousands separators: `1,234,567`.
 pub fn count_label(n: u64) -> String {
     let digits = n.to_string();
@@ -903,6 +909,8 @@ mod tests {
         assert_eq!(count_label(999), "999");
         assert_eq!(count_label(1_000), "1,000");
         assert_eq!(count_label(1_234_567), "1,234,567");
+        assert_eq!(arrival_label(0, 0), "—");
+        assert_eq!(arrival_label(1_250, 10), "1.25 ms");
         assert_eq!(channels_label(&[1, 2, 3, 4]), "1–4");
         assert_eq!(channels_label(&[1, 0, 3, 4, 7]), "1, 3–4, 7");
         assert_eq!(channels_label(&[0, 0]), "none");

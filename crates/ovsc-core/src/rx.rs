@@ -350,10 +350,12 @@ impl RxFlow {
         let ms = |samples: u64| samples as f64 * 1000.0 / sample_rate.max(1) as f64;
         let mut parts = Vec::new();
         if t.late > 0 {
+            let past = self.stats.max_late.swap(0, Ordering::Relaxed);
             parts.push(format!(
-                "{} packets arrived after their play time ({:.2} ms)",
+                "{} packets arrived after their play time ({:.2} ms), up to {:.2} ms past it",
                 t.late,
-                self.latency_ns as f64 / 1e6
+                self.latency_ns as f64 / 1e6,
+                ms(past as u64)
             ));
         }
         if t.lost > 0 {
@@ -2062,9 +2064,12 @@ impl Receiver {
             // so the packet must be here by then.
             let arrival = now.saturating_sub(ts);
             stats.max_arrival.fetch_max(arrival.min(u64::from(u32::MAX)) as u32, Ordering::Relaxed);
+            counters.rx_arrival.record(arrival, p.sample_rate);
             if arrival > p.latency {
                 counters.rx_late_packets.fetch_add(1, Ordering::Relaxed);
                 stats.late_packets.fetch_add(1, Ordering::Relaxed);
+                let past = (arrival - p.latency).min(u64::from(u32::MAX)) as u32;
+                stats.max_late.fetch_max(past, Ordering::Relaxed);
             }
             // Stamped in our future: the transmitter's clock is ahead of
             // ours, which delays its audio by as much.
@@ -2508,6 +2513,15 @@ mod tests {
         let lead = t.stats.max_early.load(Ordering::Relaxed);
         assert!((4_000..=4_800).contains(&lead), "{lead}");
         assert!(t.stats.max_arrival.load(Ordering::Relaxed) >= 10_000);
+        // 10 000 samples old against a latency of 480: about 9 520 past.
+        let past = t.stats.max_late.load(Ordering::Relaxed);
+        assert!((9_000..=10_000).contains(&past), "{past}");
+        // The on-time packet and the late one (~208 ms at 48 kHz) are in
+        // the device's histogram, the late one past its range.
+        let h = &t.counters.rx_arrival;
+        assert!(h.quantile_us(0.5) <= 3_000, "{}", h.quantile_us(0.5));
+        assert!(h.max_us() >= 200_000, "{}", h.max_us());
+        assert_eq!(h.quantile_us(1.0), h.max_us());
     }
 
     /// A flow that needs more latency than ours plays that much later.

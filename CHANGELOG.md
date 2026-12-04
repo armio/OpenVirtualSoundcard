@@ -27,6 +27,9 @@ The first public version, not released yet.
   latency, sample rate and encoding.
 - Monitoring in Dante Controller: clock state, signal meters, receive
   latency and late packets, and interface traffic.
+- How long received packets take to arrive (99.9 % and the latest), in
+  the status line and the app, so the receive latency can be set from a
+  measurement; the late-packet warning says how late they were.
 - Documentation: an independent protocol reference (`docs/PROTOCOL.md`),
   the architecture, the macOS device, and the roadmap.
 - A guide to live use (`docs/LIVE.md`): the latency budget, recommended

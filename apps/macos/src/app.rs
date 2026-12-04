@@ -319,6 +319,11 @@ impl App {
                             ("Received", logic::count_label(p.rx)),
                             ("Arrived too late", logic::count_label(p.rx_late)),
                             ("Lost", logic::count_label(p.rx_lost)),
+                            (
+                                "Arrival, 99.9 %",
+                                logic::arrival_label(p.rx_arrival_p999_us, p.rx),
+                            ),
+                            ("Arrival, latest", logic::arrival_label(p.rx_arrival_max_us, p.rx)),
                         ],
                     );
                 });

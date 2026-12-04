@@ -487,6 +487,8 @@ fn device_status(d: &Device) -> DeviceStatus {
             rx: stats.rx_packets,
             rx_late: stats.rx_late_packets,
             rx_lost: stats.rx_lost_packets,
+            rx_arrival_p999_us: stats.rx_arrival_p999_us,
+            rx_arrival_max_us: stats.rx_arrival_max_us,
         },
         remote_settings_locked: d.remote_settings_locked(),
     }
