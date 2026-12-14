@@ -157,7 +157,8 @@ backend = "coreaudio"
 Every value is checked at start. A latency below the minimum (1 ms with
 the default transmit guard) is raised to it, with a warning in the log.
 
-**The app and controllers win over this file.** A receive latency, device
+**The app and controllers win over this file.** A receive latency (**RX
+latency** in the app), device
 name or show lock set from the app or from Dante Controller, and the
 automatic `-2` rename, are saved in `state.toml` and override `ovsc.toml` at
 every start. Change those in the app; to go back to the file's values, stop

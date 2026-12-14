@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- The installer's first page (distribution.xml): what the package puts on
+     this Mac, what it leaves out, and what installing it interrupts. -->
+<style>
+  body { font: 13px -apple-system, sans-serif; line-height: 1.45; }
+  h2 { font-size: 14px; margin: 1.1em 0 0.3em; }
+  ul { margin: 0.2em 0; padding-left: 1.3em; }
+  code { font: 12px ui-monospace, Menlo, monospace; }
+</style>
+</head>
+<body>
+<p>OpenVirtualSoundcard puts this Mac on a Dante network as an audio device,
+<b>Open Virtual Soundcard</b>, that applications play to and record from.</p>
+
+<h2>Before you install: audio stops</h2>
+<ul>
+  <li><b>Every application's audio stops for a few seconds</b> at the end of
+  the installation, on every device of this Mac, not only this one: Core
+  Audio restarts to load the driver. Some applications need their audio
+  device chosen again afterwards. Do not install during a show.</li>
+  <li>If OpenVirtualSoundcard already runs, <b>its inputs and its returns to
+  the console stop for 10–20 seconds</b> while it is replaced and its
+  clock locks again. Devices receiving from it subscribe again on their
+  own.</li>
+</ul>
+
+<h2>What this package installs</h2>
+<ul>
+  <li>The Core Audio driver, in
+  <code>/Library/Audio/Plug-Ins/HAL/OpenVirtualSoundcard.driver</code>.</li>
+  <li>The daemon, <code>ovsc</code>, which runs the Dante device, and
+  its launchd job; a configuration in
+  <code>/Library/Application Support/OpenVirtualSoundcard</code> if there is
+  none; an uninstaller next to it; a log rotation rule.</li>
+  <li>A rule letting the daemon through the application firewall, if the firewall is on.</li>
+</ul>
+
+<h2>What it does not install</h2>
+<p>The <b>OpenVirtualSoundcard app</b>, which shows the device's status
+and changes its settings, is not in this package yet. To install it, follow
+<a href="https://github.com/armio/OpenVirtualSoundcard/blob/main/docs/MACOS.md#the-openvirtualsoundcard-app">The
+OpenVirtualSoundcard app</a> in the documentation
+(<code>packaging/macos/build-app.sh</code>, then
+<code>install.sh</code>).</p>
+</body>
+</html>

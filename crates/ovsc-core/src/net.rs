@@ -185,12 +185,15 @@ pub fn counter_delta(before: u64, now: u64) -> u64 {
     if now >= before { now - before } else { now + (1 << 32) - before }
 }
 
-/// The interfaces a device could run on: up, not loopback, with IPv4.
+/// The interfaces a device could run on: up, not loopback, with IPv4; and
+/// wired or Wi-Fi ones without an address yet ([`wired_or_wifi`]), with an
+/// empty `ipv4`, so that a menu can show why an adapter that is plugged in
+/// cannot be used yet.
 pub fn list_interfaces() -> Vec<NetInterface> {
     let default = netdev::get_default_interface().ok().map(|i| i.name);
     netdev::get_interfaces()
         .into_iter()
-        .filter(|i| i.is_up() && !i.is_loopback() && !i.ipv4.is_empty())
+        .filter(|i| i.is_up() && !i.is_loopback() && (!i.ipv4.is_empty() || wired_or_wifi(&i.name)))
         .map(|i| NetInterface {
             default_route: default.as_deref() == Some(i.name.as_str()),
             description: i.friendly_name.clone().filter(|d| !d.is_empty() && *d != i.name),
@@ -198,6 +201,14 @@ pub fn list_interfaces() -> Vec<NetInterface> {
             name: i.name,
         })
         .collect()
+}
+
+/// Whether `name` is that of an Ethernet or Wi-Fi adapter by its name
+/// (`en0`, `en7` on macOS; `eth0`, `enp3s0`, `wlan0` on Linux), rather
+/// than a tunnel, a bridge or a link of the system's own (`utun0`,
+/// `awdl0`, `bridge0`), which have no use without an address.
+pub fn wired_or_wifi(name: &str) -> bool {
+    ["en", "eth", "wl"].iter().any(|prefix| name.starts_with(prefix))
 }
 
 /// Binds a UDP socket to `ip:port` (port 0 = ephemeral) for unicast traffic,
@@ -281,6 +292,16 @@ fn annotate(e: io::Error, port: u16) -> io::Error {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn adapters_without_an_address_are_told_apart_by_name() {
+        for name in ["en0", "en7", "eth0", "enp3s0", "wlan0", "wlp2s0"] {
+            assert!(super::wired_or_wifi(name), "{name}");
+        }
+        for name in ["utun0", "awdl0", "llw0", "bridge0", "anpi0", "ap1", "lo0", "gif0"] {
+            assert!(!super::wired_or_wifi(name), "{name}");
+        }
+    }
+
     #[test]
     fn the_loopback_interface_has_counters() {
         let name = if cfg!(target_vendor = "apple") { "lo0" } else { "lo" };

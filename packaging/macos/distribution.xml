@@ -7,6 +7,11 @@
 -->
 <installer-gui-script minSpecVersion="2">
     <title>OpenVirtualSoundcard</title>
+    <!-- From resources/ (build-pkg.sh passes it to productbuild): what the
+         package installs and what it interrupts, before; how to tell
+         "Files installed" from "Device available", after. -->
+    <welcome file="welcome.html" mime-type="text/html"/>
+    <conclusion file="conclusion.html" mime-type="text/html"/>
     <product id="org.openvirtualsoundcard" version="@VERSION@"/>
     <allowed-os-versions>
         <os-version min="11.0"/>

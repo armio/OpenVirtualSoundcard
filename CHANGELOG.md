@@ -61,6 +61,24 @@ The first public version, not released yet.
 
 ### Changed
 
+- macOS app, after a UI and UX review: the header splits **Driver**,
+  **Client** and **Receive** (`63/64`) with words beside each light; a
+  ready device nobody uses reads **None**, not audio flowing. A pinned line
+  under the header names a failure, what it affects and **View
+  diagnostics**, and follows a restart through its stages (service, network
+  engine, clock, reception), warning past 20 s. Settings keeps the change
+  under review, the interruption and Revert/Apply in a fixed footer; the
+  confirmation leads with what stops, counts and scrolls the receivers
+  affected and focuses Cancel. After a rename, a line names the receivers
+  to reconnect in Dante Controller. Status adds RX/TX/Driver shortcuts and
+  an **Only without audio** filter; **Automatic** names its interface, and
+  interfaces without an address are listed and marked. Status colours meet
+  4.5:1 in both themes and stay on borders and icons. The control
+  protocol's device status gains `tx_latency_ms`.
+- The macOS package explains, before installing, what audio stops and what
+  it installs, and tells **Files installed** from **Device available** at
+  the end (also in `install-check.txt`).
+
 - A new receive latency, from the app or Dante Controller (ARC 0x1101),
   restarts only the receive side instead of the whole network engine: the
   receive flows are requested again at the new latency, the backends read

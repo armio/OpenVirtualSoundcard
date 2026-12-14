@@ -458,6 +458,7 @@ fn device_status(d: &Device) -> DeviceStatus {
         sample_rate: info.sample_rate,
         bits_per_sample: info.format.bits(),
         latency_ms: d.latency_ns() as f64 / 1e6,
+        tx_latency_ms: Some(f64::from(info.tx_latency_ns) / 1e6),
         rx_channels: d
             .rx_channels()
             .into_iter()
