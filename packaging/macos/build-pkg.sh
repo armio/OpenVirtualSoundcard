@@ -162,14 +162,19 @@ sed -e "s/@VERSION@/$VERSION/g" \
     "$HERE/distribution.xml" >"$STAGE/distribution.xml"
 grep -q "hostArchitectures=\"$ARCHS\"" "$STAGE/distribution.xml" ||
     fail "distribution.xml has no hostArchitectures to set"
+# The installer's welcome and conclusion pages.
+for page in welcome.html conclusion.html; do
+    [ -f "$HERE/resources/$page" ] || fail "no installer page at $HERE/resources/$page"
+done
 rm -f "$PKG"
 if [ -n "${INSTALLER_IDENTITY:-}" ]; then
     productbuild --distribution "$STAGE/distribution.xml" --package-path "$STAGE" \
-        "$STAGE/OpenVirtualSoundcard-unsigned.pkg"
+        --resources "$HERE/resources" "$STAGE/OpenVirtualSoundcard-unsigned.pkg"
     productsign --sign "$INSTALLER_IDENTITY" --timestamp "$STAGE/OpenVirtualSoundcard-unsigned.pkg" "$PKG"
     pkgutil --check-signature "$PKG"
 else
-    productbuild --distribution "$STAGE/distribution.xml" --package-path "$STAGE" "$PKG"
+    productbuild --distribution "$STAGE/distribution.xml" --package-path "$STAGE" \
+        --resources "$HERE/resources" "$PKG"
 fi
 
 if [ -n "${NOTARY_PROFILE:-}" ]; then

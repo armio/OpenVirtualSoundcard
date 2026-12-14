@@ -36,7 +36,21 @@ enum Tab {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section {
     Diagnostics,
+    Receive,
+    Transmit,
+    Driver,
 }
+
+/// A restart under way, after an applied change.
+struct RestartWatch {
+    kind: Restart,
+    started: Instant,
+    /// Whether the daemon went away since: a restarted one does.
+    seen_down: bool,
+}
+
+/// How long after the change a restart is watched at most.
+const RESTART_WATCH: Duration = Duration::from_secs(120);
 
 /// The connection, as far as the UI knows.
 enum Connection {
@@ -90,10 +104,12 @@ pub struct App {
     resubscribe: Option<logic::Resubscribe>,
     /// The next settings follow an applied change: they replace the edit.
     take_next: bool,
-    /// Until when the daemon is expected to be restarting.
-    restart_until: Option<Instant>,
+    /// The restart under way, if a change caused one.
+    restart: Option<RestartWatch>,
     /// Where the Status tab should scroll to next.
     scroll_to: Option<Section>,
+    /// Whether the receive table shows only the channels without audio.
+    rx_only_faults: bool,
 }
 
 impl App {
@@ -112,21 +128,21 @@ impl App {
             outcome: None,
             resubscribe: None,
             take_next: false,
-            restart_until: None,
+            restart: None,
             scroll_to: None,
+            rx_only_faults: false,
         }
     }
 
     fn handle(&mut self, event: Event) {
         match event {
-            Event::Problem(problem) => self.connection = Connection::Down(problem),
-            Event::Status(status) => {
-                if matches!(self.connection, Connection::Down(_)) {
-                    // Back from the restart, if one was expected.
-                    self.restart_until = None;
+            Event::Problem(problem) => {
+                if let Some(watch) = &mut self.restart {
+                    watch.seen_down = true;
                 }
-                self.connection = Connection::Up(status);
+                self.connection = Connection::Down(problem);
             }
+            Event::Status(status) => self.connection = Connection::Up(status),
             Event::Settings(new) => {
                 // The edit survives a reload, a failure and a reconnection:
                 // only an applied change replaces it.
@@ -156,9 +172,11 @@ impl App {
                     form.current = form.edited.clone();
                 }
                 self.take_next = true;
-                if restart == Restart::Daemon {
-                    self.restart_until = Some(Instant::now() + RESTART_GRACE);
-                }
+                self.restart = (restart != Restart::None).then(|| RestartWatch {
+                    kind: restart,
+                    started: Instant::now(),
+                    seen_down: false,
+                });
             }
             Event::Applied(Err(message)) => {
                 self.applying = false;
@@ -167,16 +185,29 @@ impl App {
         }
     }
 
-    /// Whether the daemon is away because a change restarts it.
-    fn restarting(&self, ctx: &egui::Context) -> bool {
-        let Some(until) = self.restart_until else { return false };
-        let left = until.saturating_duration_since(Instant::now());
-        if left.is_zero() || !matches!(self.connection, Connection::Down(_)) {
-            return false;
+    /// The restart under way and its stages, if any: done once every
+    /// stage is, or after [`RESTART_WATCH`].
+    fn restart_progress(
+        &mut self,
+        ctx: &egui::Context,
+    ) -> Option<(Restart, Duration, Vec<logic::Stage>)> {
+        let watch = self.restart.as_ref()?;
+        let elapsed = watch.started.elapsed();
+        let stages = logic::restart_stages(watch.kind, watch.seen_down, self.status());
+        if elapsed > RESTART_WATCH || stages.iter().all(|s| s.state == logic::StageState::Done) {
+            self.restart = None;
+            return None;
         }
-        // Show the problem, if there still is one, when the time is up.
-        ctx.request_repaint_after(left);
-        true
+        // The seconds count on.
+        ctx.request_repaint_after(Duration::from_secs(1));
+        Some((watch.kind, elapsed, stages))
+    }
+
+    /// Whether the daemon is away because a change restarts it, within
+    /// [`RESTART_GRACE`]: its absence is no problem to show yet.
+    fn restarting(&self) -> bool {
+        matches!(self.connection, Connection::Down(_))
+            && self.restart.as_ref().is_some_and(|w| w.started.elapsed() < RESTART_GRACE)
     }
 
     fn status(&self) -> Option<&Status> {
@@ -220,11 +251,22 @@ impl App {
             });
         });
         ui.add_space(6.0);
+        let mut to_receive = false;
         ui.horizontal_wrapped(|ui| {
             for light in logic::indicators(self.status()) {
-                indicator(ui, &light);
+                let response = indicator(ui, &light);
+                // The receive light leads to the channels without audio.
+                if light.title == "Receive" && self.device().is_some() {
+                    to_receive = ui
+                        .interact(response.rect, response.id.with("open"), egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked();
+                }
             }
         });
+        if to_receive {
+            self.show_receive();
+        }
         ui.add_space(6.0);
         self.pinned(ui);
         ui.horizontal(|ui| {
@@ -235,8 +277,47 @@ impl App {
                 // The interfaces may have changed since.
                 self.worker.send(Command::Reload);
             }
+            if self.tab == Tab::Status {
+                self.jumps(ui);
+            }
         });
         ui.add_space(6.0);
+    }
+
+    /// Shortcuts to the parts of a long Status tab, with the receive
+    /// subscriptions counted: `RX 63/64`, `TX 2`, `Driver`.
+    fn jumps(&mut self, ui: &mut Ui) {
+        let Some(device) = self.device() else { return };
+        let rx = logic::rx_summary(device);
+        let rx_label = if rx.subscribed == 0 {
+            "RX".to_owned()
+        } else {
+            format!("RX {}/{}", rx.receiving, rx.subscribed)
+        };
+        let tx_label = format!("TX {}", logic::receivers(Some(device)).len());
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui.small_button("Driver").on_hover_text("The Core Audio driver").clicked() {
+                self.tab = Tab::Status;
+                self.scroll_to = Some(Section::Driver);
+            }
+            if ui.small_button(tx_label).on_hover_text("Devices receiving from this one").clicked()
+            {
+                self.scroll_to = Some(Section::Transmit);
+            }
+            let hover = "Subscribed receive channels that get audio";
+            if ui.small_button(rx_label).on_hover_text(hover).clicked() {
+                self.show_receive();
+            }
+        });
+    }
+
+    /// Brings the receive channels into view, only those without audio if
+    /// there are any.
+    fn show_receive(&mut self) {
+        self.tab = Tab::Status;
+        self.scroll_to = Some(Section::Receive);
+        self.rx_only_faults =
+            self.device().is_some_and(|d| !logic::rx_summary(d).faults.is_empty());
     }
 
     fn device_name(&self) -> String {
@@ -253,7 +334,36 @@ impl App {
     /// however far it scrolled: the connection, a failure, and the
     /// receivers to subscribe again after a rename.
     fn pinned(&mut self, ui: &mut Ui) {
-        let restarting = self.restarting(ui.ctx());
+        let progress = self.restart_progress(ui.ctx());
+        let restarting = self.restarting();
+        if let Some((kind, elapsed, stages)) = &progress {
+            let late = *elapsed > logic::restart_expected(*kind);
+            let mut open = false;
+            // Progress is no warning, until it takes too long.
+            let (light, icon) = if late { (Light::Amber, "⚠") } else { (Light::Grey, "↻") };
+            notice(ui, light, icon, |ui| {
+                ui.horizontal(|ui| {
+                    if !late {
+                        ui.spinner();
+                    }
+                    ui.label(RichText::new(logic::restart_headline(*kind, *elapsed)).strong());
+                });
+                ui.horizontal_wrapped(|ui| {
+                    for stage in stages {
+                        let done = stage.state == logic::StageState::Done;
+                        let mark = if done { "✔" } else { "…" };
+                        ui.label(format!("{mark} {}: {}", stage.name, stage.detail));
+                    }
+                    if late {
+                        open = ui.small_button("View diagnostics").clicked();
+                    }
+                });
+            });
+            if open {
+                self.tab = Tab::Status;
+                self.scroll_to = Some(Section::Diagnostics);
+            }
+        }
         match &self.connection {
             Connection::Connecting => {
                 ui.horizontal(|ui| {
@@ -262,12 +372,8 @@ impl App {
                 });
                 ui.add_space(6.0);
             }
-            Connection::Down(_) if restarting => notice(ui, Light::Grey, "↻", |ui| {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("OpenVirtualSoundcard is restarting. Audio returns in 10–20 seconds.");
-                });
-            }),
+            // The restart's progress says it all.
+            Connection::Down(_) if restarting => {}
             Connection::Down(problem) => notice(ui, Light::Red, "✖", |ui| {
                 ui.label(RichText::new(problem.message()).strong());
                 if let Some(hint) = problem.hint() {
@@ -319,6 +425,12 @@ impl App {
     fn status_tab(&mut self, ui: &mut Ui) {
         let scroll_to = self.scroll_to.take();
         let Connection::Up(status) = &self.connection else { return };
+        let only_faults = &mut self.rx_only_faults;
+        let jump = |response: egui::Response, section: Section| {
+            if scroll_to == Some(section) {
+                response.scroll_to_me(Some(Align::TOP));
+            }
+        };
         // Audio down now first, in red; then what is worth a look.
         let (urgent, other) = logic::split_warnings(status);
         let diagnostics = ui
@@ -387,8 +499,11 @@ impl App {
             },
         );
         if let Some(device) = &status.device {
-            section(ui, "Receive channels", |ui| rx_table(ui, device));
-            section(ui, "Transmit", |ui| tx_table(ui, device));
+            jump(
+                section(ui, "Receive channels", |ui| rx_table(ui, device, only_faults)),
+                Section::Receive,
+            );
+            jump(section(ui, "Transmit", |ui| tx_table(ui, device)), Section::Transmit);
             pair(
                 ui,
                 |ui| {
@@ -408,11 +523,12 @@ impl App {
                     });
                 },
                 |ui| {
-                    section(ui, "Core Audio driver", |ui| driver_rows(ui, status));
+                    let heading = section(ui, "Core Audio driver", |ui| driver_rows(ui, status));
+                    jump(heading, Section::Driver);
                 },
             );
         } else {
-            section(ui, "Core Audio driver", |ui| driver_rows(ui, status));
+            jump(section(ui, "Core Audio driver", |ui| driver_rows(ui, status)), Section::Driver);
         }
         if !status.earlier.is_empty() {
             section(ui, "Earlier", |ui| {
@@ -449,9 +565,21 @@ impl App {
         let usable = up && !self.applying;
         let before = form.edited.clone();
         let name_problem = logic::edited_name_problem(&form.current.name, &form.edited.name);
+        let device = match &self.connection {
+            Connection::Up(status) => status.device.as_ref(),
+            _ => None,
+        };
+        let automatic =
+            logic::automatic_label(&self.interfaces, device, form.current.interface.is_empty());
+        let mut refresh = false;
         ui.add_enabled_ui(usable, |ui| {
-            section(ui, "Device", |ui| settings_form(ui, form, &self.interfaces, name_problem));
+            section(ui, "Device", |ui| {
+                settings_form(ui, form, &self.interfaces, &automatic, name_problem, &mut refresh)
+            });
         });
+        if refresh {
+            self.worker.send(Command::Reload);
+        }
         if form.edited != before {
             self.outcome = None;
             // The footer was drawn before this edit.
@@ -660,9 +788,15 @@ fn settings_form(
     ui: &mut Ui,
     form: &mut Form,
     interfaces: &[InterfaceInfo],
+    automatic: &str,
     name_problem: Option<&str>,
+    refresh: &mut bool,
 ) {
     let Form { current, edited } = form;
+    // The interface menu leaves room for the labels and its button,
+    // however narrow the window. A grid's cells measure from its last
+    // frame, so this measures the section instead.
+    let menu_width = (ui.available_width() - 210.0).clamp(160.0, 340.0);
     egui::Grid::new("settings").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
         let label = field_label(ui, "Device name");
         ui.vertical(|ui| {
@@ -689,21 +823,49 @@ fn settings_form(
         ui.end_row();
 
         let label = field_label(ui, "Network interface");
-        let choices = logic::interface_choices(interfaces, &[&current.interface, &edited.interface]);
+        let choices = logic::interface_choices(
+            interfaces,
+            &[&current.interface, &edited.interface],
+            automatic.to_owned(),
+        );
         let selected = choices
             .iter()
             .find(|(value, _)| *value == edited.interface)
             .map_or_else(|| edited.interface.clone(), |(_, label)| label.clone());
-        egui::ComboBox::from_id_salt("interface")
-            .width(340.0)
-            .selected_text(selected)
-            .show_ui(ui, |ui| {
-                for (value, label) in choices {
-                    ui.selectable_value(&mut edited.interface, value, label);
+        let problem = logic::interface_problem(interfaces, &edited.interface);
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                // The menu's button cuts its text short rather than grow.
+                let size = vec2(menu_width, ui.spacing().interact_size.y);
+                let response = ui
+                    .allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
+                        ui.set_max_width(menu_width);
+                        egui::ComboBox::from_id_salt("interface")
+                            .width(menu_width)
+                            .truncate()
+                            .selected_text(selected.clone())
+                            .show_ui(ui, |ui| {
+                                for (value, label) in choices {
+                                    ui.selectable_value(&mut edited.interface, value, label);
+                                }
+                            })
+                            .response
+                    })
+                    .inner
+                    .labelled_by(label)
+                    .on_hover_text(selected);
+                describe(ui, &response, problem);
+                if ui.button("↻").on_hover_text("Look for network interfaces again").clicked() {
+                    *refresh = true;
                 }
-            })
-            .response
-            .labelled_by(label);
+            });
+            if let Some(problem) = problem {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("⚠").color(color(ui, Light::Amber)));
+                    ui.label(RichText::new(problem).size(LABEL_SIZE));
+                });
+            }
+        });
         ui.end_row();
 
         let label = field_label(ui, "Sample rate");
@@ -740,7 +902,7 @@ fn settings_form(
             .labelled_by(label);
         ui.end_row();
 
-        let label = field_label(ui, "Latency");
+        let label = field_label(ui, "RX latency");
         ui.vertical(|ui| {
             egui::ComboBox::from_id_salt("latency")
                 .selected_text(logic::latency_label(edited.latency_ms))
@@ -779,7 +941,11 @@ fn device_rows(ui: &mut Ui, device: &DeviceStatus) {
             ("IP address", device.ip.clone()),
             ("Sample rate", logic::rate_label(device.sample_rate)),
             ("Bit depth", format!("{}-bit", device.bits_per_sample)),
-            ("Latency", logic::latency_label(device.latency_ms)),
+            ("RX latency", logic::latency_label(device.latency_ms)),
+            (
+                "Requested TX latency",
+                device.tx_latency_ms.map_or_else(|| "—".to_owned(), logic::latency_label),
+            ),
             ("Show lock", logic::lock_label(device.remote_settings_locked).into()),
         ],
     );
@@ -800,23 +966,50 @@ fn driver_rows(ui: &mut Ui, status: &Status) {
     rows(ui, "driver", &lines);
 }
 
-fn rx_table(ui: &mut Ui, device: &DeviceStatus) {
+/// The receive channels, with a count of the subscribed ones that get
+/// audio and a switch to show only those that do not.
+fn rx_table(ui: &mut Ui, device: &DeviceStatus, only_faults: &mut bool) {
     if device.rx_channels.is_empty() {
         ui.label(RichText::new("No receive channels.").weak());
         return;
     }
+    let summary = logic::rx_summary(device);
+    ui.horizontal_wrapped(|ui| {
+        ui.label(match summary.subscribed {
+            0 => format!("{} channels, none subscribed.", summary.channels),
+            n => format!(
+                "{} of {n} subscriptions get audio ({} channels).",
+                summary.receiving, summary.channels
+            ),
+        });
+        if summary.faults.is_empty() {
+            *only_faults = false;
+        } else {
+            ui.checkbox(only_faults, format!("Only without audio ({})", summary.faults.len()));
+        }
+    });
+    ui.add_space(4.0);
     egui::Grid::new("rx").num_columns(4).striped(true).spacing([16.0, 4.0]).show(ui, |ui| {
         ui.label("");
         ui.label(RichText::new("Channel").weak());
         ui.label(RichText::new("Source").weak());
         ui.label(RichText::new("State").weak());
         ui.end_row();
-        for channel in &device.rx_channels {
-            let receiving = channel.receiving.then(|| color(ui, Light::Green));
-            dot(ui, receiving).on_hover_text(if channel.receiving {
-                "Receiving"
+        for i in logic::rx_rows(device, *only_faults) {
+            let channel = &device.rx_channels[i];
+            let light = if channel.receiving {
+                Some(color(ui, Light::Green))
+            } else if logic::rx_fault(channel) {
+                Some(color(ui, Light::Red))
             } else {
-                "Not receiving"
+                None
+            };
+            dot(ui, light).on_hover_text(if channel.receiving {
+                "Receiving"
+            } else if logic::rx_fault(channel) {
+                "Subscribed, no audio"
+            } else {
+                "Not subscribed"
             });
             ui.label(&channel.name);
             ui.label(channel.source.as_deref().unwrap_or("—"));

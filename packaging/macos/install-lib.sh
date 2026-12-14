@@ -452,6 +452,26 @@ ov_wait_driver() {
     return 1
 }
 
+# Records the final check of an installation, in $OV_SUPPORT/install-check.txt
+# and the log: the files are installed (else the install stopped before
+# this), and whether the device is available ($1, yes or no: the driver
+# loaded and connected to the daemon).
+ov_install_check() {
+    local device
+    if [ "$1" = yes ]; then
+        device="yes: the driver is loaded and connected to the daemon"
+    else
+        device="no: the driver has not connected yet; restart the Mac, then open Audio MIDI Setup or the OpenVirtualSoundcard app (Driver: Ready)"
+    fi
+    {
+        echo "OpenVirtualSoundcard installation check, $(date '+%Y-%m-%d %H:%M:%S')"
+        echo "Files installed: yes"
+        echo "Device available: $device"
+    } >"$OV_SUPPORT/install-check.txt" 2>/dev/null || ov_warn "could not write $OV_SUPPORT/install-check.txt"
+    ov_log "files installed: yes"
+    ov_log "device available: $device"
+}
+
 # Prints what helps find out why the driver or the daemon is not running.
 ov_diagnostics() {
     echo "--- launchctl print system/$OV_LABEL"

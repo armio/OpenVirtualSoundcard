@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- The installer's last page (distribution.xml). A successful installation
+     means the files are in place; whether the device is available is
+     checked apart, and may need a restart of the Mac. -->
+<style>
+  body { font: 13px -apple-system, sans-serif; line-height: 1.45; }
+  h2 { font-size: 14px; margin: 1.1em 0 0.3em; }
+  ul { margin: 0.2em 0; padding-left: 1.3em; }
+  code { font: 12px ui-monospace, Menlo, monospace; }
+</style>
+</head>
+<body>
+<h2>Files installed</h2>
+<p>The driver, the daemon and their settings are in place, and the daemon
+runs.</p>
+
+<h2>Device available: check it</h2>
+<p>That the files are installed does not yet mean that the
+<b>Open Virtual Soundcard</b> device is available: Core Audio must load the
+driver, and the driver must connect to the daemon. The installer checked
+that last and wrote what it found in</p>
+<p><code>/Library/Application Support/OpenVirtualSoundcard/install-check.txt</code></p>
+<ul>
+  <li><code>Device available: yes</code>: the device is ready. It appears in
+  Audio MIDI Setup and in your applications' audio settings.</li>
+  <li><code>Device available: no</code>: <b>restart the Mac</b>, then look
+  for <b>Open Virtual Soundcard</b> in Audio MIDI Setup, or open the
+  OpenVirtualSoundcard app: its <b>Driver</b> light says <b>Ready</b>.
+  The details are in the installer log (Window ▸ Installer Log) and in
+  <code>/Library/Logs/OpenVirtualSoundcard/ovsc.log</code>.</li>
+</ul>
+<p>To see it in Terminal:
+<code>cat "/Library/Application Support/OpenVirtualSoundcard/install-check.txt"</code></p>
+</body>
+</html>

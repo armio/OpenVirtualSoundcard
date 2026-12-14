@@ -103,7 +103,19 @@ binaries) from the same files; `BUILD=1` builds both first, and
 postinstall script runs the same steps from the same `install-lib.sh`.
 `build-pkg.sh` names the package on its last line (`built <path> ...`), and
 older packages stay in `dist`. The package does not include the OpenVirtualSoundcard
-app yet: build and install it with `build-app.sh` and `install.sh`. Install that one, for example:
+app yet: build and install it with `build-app.sh` and `install.sh`.
+
+Before anything is installed, the package's first page says that Core Audio
+restarts, so every application's audio stops for a few seconds and the
+Dante inputs and returns for 10–20 s; what it installs; and that the app
+comes apart, with a link to [The OpenVirtualSoundcard
+app](#the-openvirtualsoundcard-app). Its last page tells
+two results apart: **Files installed** (always, once it got that far) and
+**Device available** (the daemon saw the driver attach within 30 s). The
+postinstall writes both to
+`/Library/Application Support/OpenVirtualSoundcard/install-check.txt`;
+when the device is not available yet, `ovsc` status and
+[Troubleshooting](#troubleshooting) say why. Install the package, for example:
 
 ```sh
 sudo installer -pkg dist/OpenVirtualSoundcard-<version>-arm64.pkg -target /
@@ -126,6 +138,7 @@ notarizes with `NOTARY_PROFILE`.
 | `/Applications/OpenVirtualSoundcard.app` | The [OpenVirtualSoundcard app](#the-openvirtualsoundcard-app), if it was built. |
 | `/var/run/ovsc/control.sock` | The daemon's [control socket](#the-control-socket), while it runs. |
 | `/Library/Application Support/OpenVirtualSoundcard/uninstall.sh` | The uninstaller. |
+| `/Library/Application Support/OpenVirtualSoundcard/install-check.txt` | What the package's last check found: files installed, and whether the device became available. Only after a package install. |
 | `/Library/LaunchDaemons/org.openvirtualsoundcard.daemon.plist` | The launchd job `org.openvirtualsoundcard.daemon`. |
 | `/Library/Logs/OpenVirtualSoundcard/ovsc.log` | The daemon's log. |
 | `/etc/newsyslog.d/org.openvirtualsoundcard.conf` | Rotates the log at 1 MiB, keeping 5 old files. The daemon notices within 5 s and writes to the new `ovsc.log`. |
@@ -402,7 +415,8 @@ without it.
     does, grey **None** without subscriptions. The devices receiving this
     one's outputs are counted apart, in its hover text. The app sees what
     it sends but not whether it arrives: a console's returns show on the
-    console's meters, or in Dante Controller.
+    console's meters, or in Dante Controller. Clicking it opens the
+    receive channels in Status.
 
   Hovering over a light, or VoiceOver, says more. Under the lights, in
   either tab and however far the page scrolled, a red line says what is
@@ -411,10 +425,24 @@ without it.
   opens the warnings in Status. An edit in Settings stays as it was while
   you look. The version of the app and of the daemon are under **About**,
   at the bottom of Status.
+
+  After Apply restarts something, the same place shows the restart as it
+  happens: the seconds gone, how long it usually takes, and each stage as
+  the app sees it come back: **Service** (the daemon answers again),
+  **Network engine**, **Clock** (locked) and **Reception** (`3/4`
+  subscribed channels with audio). Past the usual time it turns amber,
+  **Taking longer than expected: 21 s**, with **View diagnostics**; it
+  goes away once every stage is back.
 * **Status** lists the device (interface, address, sample rate, bit depth,
-  latency, whether settings from the network are locked), the clock (its
-  leader, offset, network delay and rate), the receive channels with what
-  each one is subscribed to, the transmit flows and the packet counters.
+  **RX latency** and **Requested TX latency**, whether settings from the
+  network are locked), the clock (its leader, offset, network delay and
+  rate), the receive channels with what each one is subscribed to, the
+  transmit flows and the packet counters. Buttons under the tabs jump to
+  **RX 63/64** (subscribed channels with audio, out of those subscribed),
+  **TX** and **Driver**. The receive table starts with the same count and
+  a **Only without audio** filter, which leaves the subscribed channels
+  that get nothing: with 128 channels, 64 subscribed and the last one
+  silent, it shows `63/64` and that one row.
   Warnings from the daemon come first: in red those that mean audio is down
   now (a failed driver, Core Audio no longer calling it, a gate closed
   while an application plays, a stopped transmit engine, a clock that has
@@ -434,7 +462,11 @@ without it.
   for 10 minutes; older ones move to **Earlier**, near the bottom.
 * **Settings** changes the device name, the network interface, the sample
   rate, the bit depth, the receive and transmit channel counts, the
-  latency and the [show lock](#locking-the-settings-for-a-show). The form
+  RX latency and the [show lock](#locking-the-settings-for-a-show).
+  **Automatic** names the interface it uses now, as `Automatic · Wi-Fi ·
+  en0 · 10.0.0.3`; ↻ lists the interfaces again, and one that is up
+  without an address yet is listed as `en5 (no address)`, with a warning
+  if it is chosen. The form
   scrolls; a footer under it stays in place with the change under review
   (`Sample rate: 48 kHz → 96 kHz`), what it cuts (**Inputs and returns
   stop for 10–20 s.**, and how many receivers that affects), **Revert** and
@@ -488,7 +520,7 @@ echo '{"op":"apply","change":{"latency_ms":2}}' | nc -U /var/run/ovsc/control.so
 |---|---|
 | `{"op":"status"}` | `"result":"status"`: the device, the clock, the driver (`audio_flowing`; `faulted`, a driver silent until Core Audio restarts; `audio_trouble`, audible problems in the last 30 s) and `warnings`, of which the first `urgent_warnings` mean audio is down now; `earlier` holds controllers' changes older than 10 minutes. |
 | `{"op":"settings"}` | `"result":"settings"`: `name`, `interface`, `sample_rate`, `bits_per_sample`, `rx_channels`, `tx_channels`, `latency_ms`, `lock_remote_settings`. |
-| `{"op":"interfaces"}` | `"result":"interfaces"`: the interfaces that are up and have an IPv4 address. |
+| `{"op":"interfaces"}` | `"result":"interfaces"`: the interfaces that are up and have an IPv4 address, and the wired or Wi-Fi ones (`en*`, `eth*`, `wl*`) that are up without one yet, with an empty `ipv4`. |
 | `{"op":"apply","change":{...}}` | `"result":"applied"` with `"restart"`: `"none"`, `"receive"` (a new latency: the receive flows restart, the rest runs on) or `"daemon"` (the daemon exits for launchd to start it again); or `"result":"error"` with a `message`, and nothing changed. `change` holds any of the settings' fields. Daemons before `"receive"` answered `"device"` for a new latency (the whole network engine restarted). |
 
 ## What applications see

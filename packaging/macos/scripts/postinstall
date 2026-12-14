@@ -23,8 +23,14 @@ fi
 ov_firewall
 # The files are installed and the daemon runs. A driver that has not loaded
 # yet may still load after a restart of the Mac, so this does not fail the
-# installation; the diagnostics are in the install log.
+# installation; the diagnostics are in the install log. The final check
+# says which of the two the installation reached: the files, or the device
+# too. The conclusion page tells where to read it.
 ov_restart_coreaudiod || ov_warn "could not restart coreaudiod"
-ov_wait_driver ||
+if ov_wait_driver; then
+    ov_install_check yes
+else
     ov_warn "the driver has not connected yet; restart the Mac if the OpenVirtualSoundcard device does not appear"
+    ov_install_check no
+fi
 exit 0

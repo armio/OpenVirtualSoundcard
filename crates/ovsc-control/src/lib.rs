@@ -144,7 +144,15 @@ pub struct DeviceStatus {
     pub ip: String,
     pub sample_rate: u32,
     pub bits_per_sample: u16,
+    /// The receive latency, ms: received audio plays this long after its
+    /// timestamp.
     pub latency_ms: f64,
+    /// The transmit latency, ms: the least receive latency the device asks
+    /// of the devices receiving its outputs (a console's returns). A
+    /// receive latency set from the app or a controller leaves it alone.
+    /// None from a daemon before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_latency_ms: Option<f64>,
     /// The receive channels: the Core Audio device's inputs.
     pub rx_channels: Vec<RxChannelStatus>,
     /// The transmit channel names: the Core Audio device's outputs.
@@ -296,7 +304,10 @@ impl SettingsChange {
     }
 }
 
-/// A network interface with an IPv4 address.
+/// A network interface the device could use: one with an IPv4 address, or
+/// a wired or Wi-Fi adapter without one yet (an empty [`InterfaceInfo::ipv4`]:
+/// not usable until it has one). Daemons before that listed only the
+/// first kind.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct InterfaceInfo {
     /// BSD name, `en7`.

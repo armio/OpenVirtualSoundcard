@@ -2,6 +2,7 @@
 //! edit changes and restarts, and the words shown for values and problems.
 
 use std::io;
+use std::time::Duration;
 
 use ovsc_control::{
     BITS_PER_SAMPLE, ClockInfo, DeviceStatus, DriverInfo, InterfaceInfo, LATENCY_CHOICES_MS,
@@ -13,7 +14,7 @@ pub const START_COMMAND: &str =
     "sudo launchctl bootstrap system /Library/LaunchDaemons/org.openvirtualsoundcard.daemon.plist";
 
 /// The network interface menu's entry for the interface of the default
-/// route (an empty setting).
+/// route (an empty setting), when which one that is is not known.
 pub const AUTOMATIC_INTERFACE: &str = "Automatic (default route)";
 
 /// The longest device name, as for `ovsc_proto::validate_device_name`.
@@ -63,7 +64,7 @@ pub fn change_lines(current: &Settings, change: &SettingsChange) -> Vec<String> 
         line("Transmit channels", current.tx_channels.to_string(), n.to_string());
     }
     if let Some(ms) = change.latency_ms {
-        line("Receive latency", latency_label(current.latency_ms), latency_label(ms));
+        line("RX latency", latency_label(current.latency_ms), latency_label(ms));
     }
     if let Some(locked) = change.lock_remote_settings {
         let word = |l: bool| if l { "locked" } else { "allowed" }.to_owned();
@@ -405,7 +406,8 @@ pub fn latency_choices(current: f64) -> Vec<f64> {
     choices
 }
 
-/// An interface as the menu shows it: `USB 10/100/1000 LAN — en7 (192.168.0.8)`.
+/// An interface as the menu shows it: `USB 10/100/1000 LAN — en7 (192.168.0.8)`,
+/// or `(no address)` for an adapter without IPv4 yet.
 pub fn interface_label(interface: &InterfaceInfo) -> String {
     let mut label = String::new();
     if !interface.description.is_empty() && interface.description != interface.name {
@@ -413,17 +415,62 @@ pub fn interface_label(interface: &InterfaceInfo) -> String {
         label.push_str(" — ");
     }
     label.push_str(&interface.name);
-    if !interface.ipv4.is_empty() {
+    if interface.ipv4.is_empty() {
+        label.push_str(" (no address)");
+    } else {
         label.push_str(&format!(" ({})", interface.ipv4.join(", ")));
     }
     label
 }
 
+/// The Automatic entry, naming the interface it stands for when that is
+/// known: `Automatic · Wi-Fi · en0 · 10.0.0.3`. The running device's
+/// interface when it runs on the automatic setting (`automatic_now`),
+/// else the interface of the default route.
+pub fn automatic_label(
+    interfaces: &[InterfaceInfo],
+    device: Option<&DeviceStatus>,
+    automatic_now: bool,
+) -> String {
+    let (name, ip) = match device {
+        Some(d) if automatic_now && !d.interface.is_empty() => (d.interface.clone(), d.ip.clone()),
+        _ => match interfaces.iter().find(|i| i.default_route) {
+            Some(i) => (i.name.clone(), i.ipv4.first().cloned().unwrap_or_default()),
+            None => return AUTOMATIC_INTERFACE.to_owned(),
+        },
+    };
+    let description = interfaces
+        .iter()
+        .find(|i| i.name == name)
+        .map(|i| i.description.clone())
+        .filter(|d| !d.is_empty() && *d != name);
+    let mut parts = vec!["Automatic".to_owned()];
+    parts.extend(description);
+    parts.push(name);
+    if !ip.is_empty() {
+        parts.push(ip);
+    }
+    parts.join(" · ")
+}
+
+/// What is wrong with choosing `value` as the interface, if it is an
+/// adapter without an address.
+pub fn interface_problem(interfaces: &[InterfaceInfo], value: &str) -> Option<&'static str> {
+    interfaces.iter().any(|i| i.name == value && i.ipv4.is_empty()).then_some(
+        "This adapter has no IPv4 address yet: the device cannot run on it until it gets one.",
+    )
+}
+
 /// The network interface menu: each entry's setting and label. Automatic
-/// comes first, then the interfaces, then each of `keep` (the configured and
-/// the selected setting) that is none of them, so it stays visible.
-pub fn interface_choices(interfaces: &[InterfaceInfo], keep: &[&str]) -> Vec<(String, String)> {
-    let mut choices = vec![(String::new(), AUTOMATIC_INTERFACE.to_owned())];
+/// (labelled `automatic`, see [`automatic_label`]) comes first, then the
+/// interfaces, then each of `keep` (the configured and the selected
+/// setting) that is none of them, so it stays visible.
+pub fn interface_choices(
+    interfaces: &[InterfaceInfo],
+    keep: &[&str],
+    automatic: String,
+) -> Vec<(String, String)> {
+    let mut choices = vec![(String::new(), automatic)];
     choices.extend(interfaces.iter().map(|i| (i.name.clone(), interface_label(i))));
     for &value in keep {
         if choices.iter().any(|(v, _)| v == value) {
@@ -614,6 +661,12 @@ pub fn rx_summary(device: &DeviceStatus) -> RxSummary {
     }
 }
 
+/// The rows of the receive table to show: all, or with `only_faults` the
+/// subscribed channels without audio.
+pub fn rx_rows(device: &DeviceStatus, only_faults: bool) -> Vec<usize> {
+    if only_faults { rx_summary(device).faults } else { (0..device.rx_channels.len()).collect() }
+}
+
 /// The receive light: subscribed channels receiving, as `63/64`. Grey
 /// without subscriptions or a running engine, green when all receive, red
 /// when none does, amber in between.
@@ -785,6 +838,104 @@ pub fn channels_label(channels: &[u16]) -> String {
         i = j + 1;
     }
     if parts.is_empty() { "none".to_owned() } else { parts.join(", ") }
+}
+
+/// How far a stage of a restart is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StageState {
+    Waiting,
+    Done,
+}
+
+/// A part of the way back from a restart that can be checked: the daemon
+/// (or the network engine), the clock, the receive side.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stage {
+    pub name: &'static str,
+    pub state: StageState,
+    /// Where it is, in a word or two: `locking`, `2/4`.
+    pub detail: String,
+}
+
+/// The stages a restart of `restart` goes through, and how far each is,
+/// from what the app knows now: `status` if the daemon answers, and
+/// `seen_down`, whether it went away since the change (a restarted daemon
+/// does; until then its answers are the old daemon's). A new latency
+/// restarts the receive side only, and the network engine keeps the clock.
+pub fn restart_stages(restart: Restart, seen_down: bool, status: Option<&Status>) -> Vec<Stage> {
+    let stage = |name, done: bool, detail: String| Stage {
+        name,
+        state: if done { StageState::Done } else { StageState::Waiting },
+        detail,
+    };
+    let mut stages = Vec::new();
+    match restart {
+        Restart::None => return stages,
+        Restart::Daemon => {
+            let back = seen_down && status.is_some();
+            let detail = if back { "back" } else { "restarting" };
+            stages.push(stage("Service", back, detail.to_owned()));
+        }
+        Restart::Device => {
+            let running = status.is_some_and(|s| s.engine_running && s.device.is_some());
+            stages.push(stage(
+                "Network engine",
+                running,
+                if running { "running" } else { "restarting" }.to_owned(),
+            ));
+        }
+        Restart::Receive => {}
+    }
+    // The old daemon's status says nothing about the new one.
+    let status = status.filter(|_| restart != Restart::Daemon || seen_down);
+    if restart == Restart::Daemon {
+        match status {
+            Some(s) => stages.push(stage("Clock", s.clock.locked, clock_light(&s.clock).1)),
+            None => stages.push(stage("Clock", false, "waiting".to_owned())),
+        }
+    }
+    let reception = match status.and_then(|s| s.device.as_ref()) {
+        Some(device) => {
+            let s = rx_summary(device);
+            match s.subscribed {
+                0 => stage("Reception", true, "no subscriptions".to_owned()),
+                n => stage("Reception", s.receiving == n, format!("{}/{n}", s.receiving)),
+            }
+        }
+        None => stage("Reception", false, "waiting".to_owned()),
+    };
+    stages.push(reception);
+    stages
+}
+
+/// How long a restart of `restart` should take at most, before the app
+/// says it takes longer.
+pub fn restart_expected(restart: Restart) -> Duration {
+    Duration::from_secs(match restart {
+        Restart::Daemon => 20,
+        Restart::Device => 10,
+        Restart::Receive | Restart::None => 5,
+    })
+}
+
+/// The line over the stages of a restart, `elapsed` after the change.
+pub fn restart_headline(restart: Restart, elapsed: Duration) -> String {
+    let what = match restart {
+        Restart::Daemon => "OpenVirtualSoundcard is restarting",
+        Restart::Device => "The network engine is restarting",
+        _ => "The inputs are restarting",
+    };
+    let seconds = elapsed.as_secs();
+    if elapsed > restart_expected(restart) {
+        format!("Taking longer than expected: {seconds} s")
+    } else {
+        let expected = match restart {
+            Restart::Daemon => "usually 10–20 s",
+            Restart::Device => "usually a second or two",
+            _ => "usually about a second",
+        };
+        format!("{what}: {seconds} s ({expected})")
+    }
 }
 
 /// Why the app cannot show or change anything.
@@ -1026,6 +1177,7 @@ mod tests {
             sample_rate: 48_000,
             bits_per_sample: 24,
             latency_ms: 4.0,
+            tx_latency_ms: Some(1.0),
             rx_channels: Vec::new(),
             tx_channels: vec!["01".into(), "02".into()],
             tx_flows: receivers
@@ -1236,12 +1388,45 @@ mod tests {
     fn interface_labels() {
         let en7 = interface("en7", "USB 10/100/1000 LAN", &["192.168.0.8"]);
         assert_eq!(interface_label(&en7), "USB 10/100/1000 LAN — en7 (192.168.0.8)");
-        assert_eq!(interface_label(&interface("en0", "", &[])), "en0");
+        assert_eq!(interface_label(&interface("en0", "", &[])), "en0 (no address)");
         assert_eq!(interface_label(&interface("en0", "en0", &["10.0.0.2"])), "en0 (10.0.0.2)");
         assert_eq!(
             interface_label(&interface("en1", "Wi-Fi", &["10.0.0.3", "169.254.1.2"])),
             "Wi-Fi — en1 (10.0.0.3, 169.254.1.2)"
         );
+    }
+
+    #[test]
+    fn automatic_names_its_adapter() {
+        let mut wifi = interface("en0", "Wi-Fi", &["10.0.0.3"]);
+        wifi.default_route = true;
+        let list = [
+            wifi,
+            interface("en7", "USB 10/100/1000 LAN", &["192.168.0.8"]),
+            interface("en5", "Thunderbolt Ethernet", &[]),
+        ];
+        // Not running: the interface of the default route.
+        assert_eq!(automatic_label(&list, None, true), "Automatic · Wi-Fi · en0 · 10.0.0.3");
+        // Running on the automatic setting: the interface it runs on.
+        let device = device_with_flows(&[]);
+        assert_eq!(
+            automatic_label(&list, Some(&device), true),
+            "Automatic · USB 10/100/1000 LAN · en7 · 192.168.0.8"
+        );
+        // Running on a chosen interface: Automatic is still the default
+        // route's.
+        assert_eq!(
+            automatic_label(&list, Some(&device), false),
+            "Automatic · Wi-Fi · en0 · 10.0.0.3"
+        );
+        // Nothing known.
+        assert_eq!(automatic_label(&list[1..], None, true), AUTOMATIC_INTERFACE);
+        // An adapter without an address is listed, marked, and warned of.
+        let choices = interface_choices(&list, &[""], automatic_label(&list, None, true));
+        assert_eq!(choices[3].1, "Thunderbolt Ethernet — en5 (no address)");
+        assert!(interface_problem(&list, "en5").is_some());
+        assert_eq!(interface_problem(&list, "en7"), None);
+        assert_eq!(interface_problem(&list, ""), None);
     }
 
     #[test]
@@ -1251,16 +1436,19 @@ mod tests {
             interface("en7", "USB 10/100/1000 LAN", &["192.168.0.8"]),
         ];
         let values = |keep: &[&str]| -> Vec<String> {
-            interface_choices(&list, keep).into_iter().map(|(v, _)| v).collect()
+            interface_choices(&list, keep, AUTOMATIC_INTERFACE.into())
+                .into_iter()
+                .map(|(v, _)| v)
+                .collect()
         };
         assert_eq!(values(&["en7", ""]), ["", "en0", "en7"]);
         assert_eq!(values(&["en9", "en9"]), ["", "en0", "en7", "en9"]);
-        let choices = interface_choices(&list, &["en9", "192.168.0.8"]);
+        let choices = interface_choices(&list, &["en9", "192.168.0.8"], AUTOMATIC_INTERFACE.into());
         assert_eq!(choices[0].1, AUTOMATIC_INTERFACE);
         assert_eq!(choices[1].1, "Ethernet — en0 (10.0.0.2)");
         assert_eq!(choices[3].1, "en9 (not available)");
         assert_eq!(choices[4].1, "192.168.0.8 (on en7)");
-        assert_eq!(interface_choices(&[], &[""]).len(), 1);
+        assert_eq!(interface_choices(&[], &[""], AUTOMATIC_INTERFACE.into()).len(), 1);
     }
 
     #[test]
@@ -1382,6 +1570,84 @@ mod tests {
         assert!(words(&none) != words(&no_routes) && words(&no_routes) != words(&active));
         // Not connected: unknown, grey.
         assert!(indicators(None).iter().all(|i| i.light == Light::Grey && i.word == "Unknown"));
+    }
+
+    #[test]
+    fn one_failed_channel_of_128_is_found_at_once() {
+        // 128 receive channels, the first 64 subscribed, the last of them
+        // without audio.
+        let mut device = device_with_flows(&[Some("console-foh")]);
+        device.rx_channels = (0..128)
+            .map(|i| {
+                let name = format!("{:03}", i + 1);
+                let source = (i < 64).then(|| format!("{name}@stagebox"));
+                rx(&name, source.as_deref(), i < 63)
+            })
+            .collect();
+        let s = rx_summary(&device);
+        assert_eq!((s.channels, s.subscribed, s.receiving), (128, 64, 63));
+        assert_eq!(receive_light(Some(&device)), (Light::Amber, "63/64".to_owned()));
+        // The filter leaves that one row.
+        assert_eq!(rx_rows(&device, true), [63]);
+        assert_eq!(device.rx_channels[63].name, "064");
+        assert_eq!(rx_rows(&device, false).len(), 128);
+        let detail = receive_detail(Some(&device));
+        assert!(detail.contains("63 of 64") && detail.contains("No audio on 064"), "{detail}");
+        assert!(detail.contains("1 device receives from this one"), "{detail}");
+    }
+
+    #[test]
+    fn a_daemon_restart_goes_through_service_clock_and_reception() {
+        let states = |stages: &[Stage]| -> Vec<(&str, StageState, String)> {
+            stages.iter().map(|s| (s.name, s.state, s.detail.clone())).collect()
+        };
+        use StageState::{Done, Waiting};
+        let mut device = device_with_flows(&[]);
+        device.rx_channels =
+            vec![rx("01", Some("01@desk"), false), rx("02", Some("02@desk"), false)];
+        let mut status = status_with(ready(true), Some(device));
+        // The old daemon still answers: nothing counts yet.
+        assert_eq!(
+            states(&restart_stages(Restart::Daemon, false, Some(&status))),
+            [
+                ("Service", Waiting, "restarting".to_owned()),
+                ("Clock", Waiting, "waiting".to_owned()),
+                ("Reception", Waiting, "waiting".to_owned()),
+            ]
+        );
+        // Gone, then back with the clock locking.
+        assert_eq!(restart_stages(Restart::Daemon, true, None)[0].state, Waiting);
+        status.clock.locked = false;
+        status.clock.state = "Locking".into();
+        assert_eq!(
+            states(&restart_stages(Restart::Daemon, true, Some(&status))),
+            [
+                ("Service", Done, "back".to_owned()),
+                ("Clock", Waiting, "Locking".to_owned()),
+                ("Reception", Waiting, "0/2".to_owned()),
+            ]
+        );
+        // Locked and receiving: done.
+        status.clock.locked = true;
+        status.clock.state = "Locked".into();
+        for c in &mut status.device.as_mut().unwrap().rx_channels {
+            c.receiving = true;
+        }
+        let stages = restart_stages(Restart::Daemon, true, Some(&status));
+        assert!(stages.iter().all(|s| s.state == Done), "{stages:?}");
+        // A new latency: the receive side only.
+        let stages = restart_stages(Restart::Receive, false, Some(&status));
+        assert_eq!(states(&stages), [("Reception", Done, "2/2".to_owned())]);
+        assert!(restart_stages(Restart::None, false, Some(&status)).is_empty());
+    }
+
+    #[test]
+    fn a_slow_restart_says_so() {
+        let at = |s| restart_headline(Restart::Daemon, Duration::from_secs(s));
+        assert_eq!(at(12), "OpenVirtualSoundcard is restarting: 12 s (usually 10–20 s)");
+        assert_eq!(at(20), "OpenVirtualSoundcard is restarting: 20 s (usually 10–20 s)");
+        assert_eq!(at(21), "Taking longer than expected: 21 s");
+        assert!(restart_headline(Restart::Receive, Duration::from_secs(6)).starts_with("Taking"));
     }
 
     #[test]
