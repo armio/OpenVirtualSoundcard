@@ -5,7 +5,7 @@ use std::io;
 
 use ovsc_control::{
     BITS_PER_SAMPLE, ClockInfo, DeviceStatus, DriverInfo, InterfaceInfo, LATENCY_CHOICES_MS,
-    PROTOCOL_VERSION, Restart, SAMPLE_RATES, Settings, SettingsChange, Status,
+    PROTOCOL_VERSION, Restart, RxChannelStatus, SAMPLE_RATES, Settings, SettingsChange, Status,
 };
 
 /// The command that starts the daemon, for when it does not run.
@@ -37,6 +37,41 @@ pub fn change(current: &Settings, edited: &Settings) -> SettingsChange {
     }
 }
 
+/// The edit under review, a line per field: `Sample rate: 48 kHz → 96 kHz`.
+pub fn change_lines(current: &Settings, change: &SettingsChange) -> Vec<String> {
+    let interface = |s: &str| if s.is_empty() { "Automatic".to_owned() } else { s.to_owned() };
+    let mut lines = Vec::new();
+    let mut line = |field: &str, from: String, to: String| {
+        lines.push(format!("{field}: {from} → {to}"));
+    };
+    if let Some(name) = &change.name {
+        line("Name", current.name.clone(), name.clone());
+    }
+    if let Some(i) = &change.interface {
+        line("Network interface", interface(&current.interface), interface(i));
+    }
+    if let Some(rate) = change.sample_rate {
+        line("Sample rate", rate_label(current.sample_rate), rate_label(rate));
+    }
+    if let Some(bits) = change.bits_per_sample {
+        line("Bit depth", bits_label(current.bits_per_sample), bits_label(bits));
+    }
+    if let Some(n) = change.rx_channels {
+        line("Receive channels", current.rx_channels.to_string(), n.to_string());
+    }
+    if let Some(n) = change.tx_channels {
+        line("Transmit channels", current.tx_channels.to_string(), n.to_string());
+    }
+    if let Some(ms) = change.latency_ms {
+        line("Receive latency", latency_label(current.latency_ms), latency_label(ms));
+    }
+    if let Some(locked) = change.lock_remote_settings {
+        let word = |l: bool| if l { "locked" } else { "allowed" }.to_owned();
+        line("Remote edits", word(current.lock_remote_settings), word(locked));
+    }
+    lines
+}
+
 /// What applying `change` should restart. The daemon's answer has the last
 /// word; this decides whether to ask first.
 pub fn expected_restart(change: &SettingsChange) -> Restart {
@@ -54,33 +89,48 @@ pub fn expected_restart(change: &SettingsChange) -> Restart {
     }
 }
 
+/// What a change that restarts `restart` cuts, in one line to lead with:
+/// what stops, and for how long.
+pub fn interruption_headline(restart: Restart) -> Option<&'static str> {
+    match restart {
+        Restart::None => None,
+        Restart::Receive => Some("Inputs stop for about a second. Returns carry on."),
+        Restart::Device => Some("Inputs and returns stop for a second or two."),
+        Restart::Daemon => Some("Inputs and returns stop for 10–20 s."),
+    }
+}
+
 /// What applying a change that restarts `restart` does to the audio, if
-/// anything. A new latency restarts the inputs only. A restart of the
-/// network engine (by daemons before that) or of the daemon closes the
-/// flows other devices receive from this one too, so the returns to a
-/// console drop with the inputs, and each receiver must ask for its flow
-/// again.
-pub fn interruption(restart: Restart) -> Option<&'static str> {
+/// anything, past the headline. A new latency restarts the inputs only. A
+/// restart of the network engine (by daemons before that) or of the daemon
+/// closes the flows other devices receive from this one too, so the
+/// returns to a console drop with the inputs. Receivers subscribe again on
+/// their own once the device is back under the same name, so `renamed`
+/// says whether that holds.
+pub fn interruption(restart: Restart, renamed: bool) -> Option<String> {
+    let back = if renamed {
+        ""
+    } else {
+        " Devices receiving from it, such as a console taking returns, subscribe again on their \
+         own once it is back."
+    };
     match restart {
         Restart::None => None,
         Restart::Receive => Some(
-            "This device's inputs stop for about a second while it requests them again at the \
-             new latency. The feeds other devices receive from it, such as returns to the \
-             console, carry on. Core Audio sees the device change its input timing, and some \
-             applications restart their audio engine on that, which interrupts their audio for \
-             a moment.",
+            "This device's inputs stop while it requests them again at the new latency. The \
+             feeds other devices receive from it, such as returns to the console, carry on. Core \
+             Audio sees the device change its input timing, and some applications restart their \
+             audio engine on that, which interrupts their audio for a moment."
+                .to_owned(),
         ),
-        Restart::Device => Some(
-            "Audio stops for a second or two in both directions while the network engine \
-             restarts: this device's inputs, and the feeds other devices receive from it, such as \
-             returns to the console. Those devices must then request their feeds again, which may \
-             take them several more seconds.",
-        ),
-        Restart::Daemon => Some(
-            "Audio stops for 10–20 seconds in both directions while OpenVirtualSoundcard \
-             restarts: this device's inputs, and the feeds other devices receive from it, such as \
-             returns to the console, which those devices must then request again.",
-        ),
+        Restart::Device => Some(format!(
+            "The network engine restarts: this device's inputs stop, and so do the feeds other \
+             devices receive from it.{back}"
+        )),
+        Restart::Daemon => Some(format!(
+            "OpenVirtualSoundcard restarts and its clock locks again: this device's inputs stop, \
+             and so do the feeds other devices receive from it.{back}"
+        )),
     }
 }
 
@@ -103,28 +153,43 @@ pub fn receivers(device: Option<&DeviceStatus>) -> Vec<String> {
 }
 
 /// What renaming the device from `old` to `new` does to the devices
-/// subscribed to its channels (`receivers` receive from it now). Dante
-/// subscriptions name the transmitting device (`channel@device`), so theirs
-/// stop resolving, and stay so after any restart, until they are patched
-/// again.
-pub fn rename_warning(old: &str, new: &str, receivers: &[String]) -> String {
-    let who = if receivers.is_empty() {
-        "Devices subscribed to this device's channels".to_owned()
-    } else {
-        format!("Devices subscribed to this device's channels (now: {})", receivers.join(", "))
-    };
+/// subscribed to its channels. Dante subscriptions name the transmitting
+/// device (`channel@device`), so theirs stop resolving, and stay so after
+/// any restart, until they are made again. Who receives now is listed
+/// apart ([`Confirmation::receivers`]), not run into these words.
+pub fn rename_warning(old: &str, new: &str) -> String {
     format!(
-        "{who} lose them: their subscriptions name \"{old}\" and stop resolving, so returns to \
-         the console can go silent. Patch them again to \"{new}\" in Dante Controller."
+        "Subscriptions to this device's channels name \"{old}\". Once it is \"{new}\" they stop \
+         resolving, and the returns they carry stay silent, through any restart, until each \
+         receiver is subscribed again to \"{new}\" in Dante Controller."
     )
 }
 
-/// What the user must accept before a change is sent.
+/// What the user must accept before a change is sent: a fixed title and
+/// headline, details, and the devices it cuts off, listed apart so that a
+/// long list scrolls instead of pushing the buttons away.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Confirmation {
     pub title: &'static str,
-    pub text: String,
+    /// What stops, and for how long: the first thing read.
+    pub headline: String,
+    pub details: Vec<String>,
+    /// The devices receiving from this one now whose audio the change
+    /// cuts; empty when it leaves the returns alone.
+    pub receivers: Vec<String>,
     pub button: &'static str,
+}
+
+impl Confirmation {
+    /// The heading of the receiver list: `32 receivers affected`. None when
+    /// the change leaves the returns alone.
+    pub fn receivers_heading(&self) -> Option<String> {
+        match self.receivers.len() {
+            0 => None,
+            1 => Some("1 receiver affected".to_owned()),
+            n => Some(format!("{n} receivers affected")),
+        }
+    }
 }
 
 /// The confirmation `change` needs, if it interrupts audio or breaks other
@@ -136,11 +201,19 @@ pub fn confirmation(
     receivers: &[String],
 ) -> Option<Confirmation> {
     let restart = expected_restart(change);
-    let mut text: Vec<String> = interruption(restart).map(str::to_owned).into_iter().collect();
+    let renamed = change.name.is_some();
+    let mut details: Vec<String> = interruption(restart, renamed).into_iter().collect();
     if let Some(name) = &change.name {
-        text.push(rename_warning(current, name, receivers));
+        details.push(rename_warning(current, name));
+        if receivers.is_empty() {
+            details.push(
+                "No device receives from this one right now, but subscriptions to it may still \
+                 exist."
+                    .to_owned(),
+            );
+        }
     }
-    if text.is_empty() {
+    if details.is_empty() {
         return None;
     }
     let (title, button) = match restart {
@@ -149,42 +222,86 @@ pub fn confirmation(
         Restart::Receive => ("Restart the inputs?", "Restart"),
         Restart::None => ("Rename the device?", "Rename"),
     };
-    Some(Confirmation { title, text: text.join("\n\n"), button })
+    let headline = match interruption_headline(restart) {
+        Some(h) => h.to_owned(),
+        None => "Returns to subscribed devices stop until each is subscribed again.".to_owned(),
+    };
+    // A new latency leaves the returns alone, unless the name changes too.
+    let cuts_returns = renamed || matches!(restart, Restart::Device | Restart::Daemon);
+    let receivers = if cuts_returns { receivers.to_vec() } else { Vec::new() };
+    Some(Confirmation { title, headline, details, receivers, button })
 }
 
 /// What the show lock does, for the settings form.
 pub const LOCK_HELP: &str = "While locked, Dante Controller cannot change the latency, sample \
     rate, encoding or names. Routing stays open, and changes made here still apply.";
 
-/// The show lock's state, for the status.
+/// The show lock's state, for the status and the header.
 pub fn lock_label(locked: bool) -> &'static str {
-    if locked { "Locked" } else { "Open to controllers" }
+    if locked { "Remote edits locked" } else { "Remote edits allowed" }
 }
 
 /// What the user is told once the daemon accepted `change`, which restarts
-/// `restart`.
-pub fn applied_message(change: &SettingsChange, restart: Restart) -> &'static str {
+/// `restart`: what happens to the audio. A rename leaves a task too
+/// ([`Resubscribe`]), shown apart from this; so the words here never say
+/// the receivers come back on their own when the name changed.
+pub fn applied_message(change: &SettingsChange, restart: Restart) -> String {
+    let renamed = change.name.is_some();
+    let on_their_own =
+        if renamed { "" } else { " Devices receiving from this one subscribe again on their own." };
     match restart {
-        Restart::Receive => {
-            "Saved. The inputs return at the new latency in about a second; the feeds other \
-             devices receive from this one carried on."
-        }
-        Restart::Device => {
-            "Saved. The network engine restarts; audio returns in a second or two, and devices \
-             receiving from this one subscribe again on their own."
-        }
-        Restart::Daemon => {
-            "Saved. OpenVirtualSoundcard restarts; audio returns in 10–20 seconds, and devices \
-             receiving from this one subscribe again on their own."
-        }
-        Restart::None if change.name.is_some() => {
-            "Saved. Patch the subscriptions to this device's channels again in Dante Controller."
-        }
+        Restart::Receive => "Saved. The inputs return at the new latency in about a second; the \
+                             returns carried on."
+            .to_owned(),
+        Restart::Device => format!(
+            "Saved. The network engine restarts; audio returns in a second or two.{on_their_own}"
+        ),
+        Restart::Daemon => format!(
+            "Saved. OpenVirtualSoundcard restarts; audio returns in 10–20 seconds.{on_their_own}"
+        ),
+        Restart::None if renamed => "Saved. The new name applies now.".to_owned(),
         Restart::None => match change.lock_remote_settings {
             Some(true) => "Saved. Dante Controller can no longer change these settings.",
             Some(false) => "Saved. Dante Controller can change these settings again.",
             None => "Saved.",
-        },
+        }
+        .to_owned(),
+    }
+}
+
+/// What is left to do after a rename, kept in view until the user is done
+/// with it: the receivers that subscribed to the old name, as listed
+/// before the change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Resubscribe {
+    pub old: String,
+    pub new: String,
+    pub receivers: Vec<String>,
+}
+
+impl Resubscribe {
+    /// The task after `change`, sent while the device was called `old` and
+    /// `receivers` received from it, if it renames the device.
+    pub fn after(change: &SettingsChange, old: &str, receivers: &[String]) -> Option<Resubscribe> {
+        let new = change.name.as_deref()?;
+        (new != old).then(|| Resubscribe {
+            old: old.to_owned(),
+            new: new.to_owned(),
+            receivers: receivers.to_vec(),
+        })
+    }
+
+    /// `studio-mac → studio-b. Reconnect console-foh in Dante Controller.`
+    pub fn text(&self) -> String {
+        let who = match &self.receivers[..] {
+            [] => "every device subscribed to its channels".to_owned(),
+            [one] => one.clone(),
+            [a, b] => format!("{a} and {b}"),
+            [a, b, c] => format!("{a}, {b} and {c}"),
+            [a, b, rest @ ..] => format!("{a}, {b} and {} more", rest.len()),
+        };
+        let old = if self.old.is_empty() { "The old name" } else { &self.old };
+        format!("{old} → {}. Reconnect {who} in Dante Controller.", self.new)
     }
 }
 
@@ -331,6 +448,42 @@ pub enum Light {
     Grey,
 }
 
+/// The panel's background in the light and dark themes (egui's
+/// `panel_fill`, which modal windows share).
+pub const BACKGROUND: [[u8; 3]; 2] = [[248, 248, 248], [27, 27, 27]];
+
+/// A light's colour in the light (`dark` false) or dark theme. macOS's
+/// system colours are too pale on a light background (its orange is
+/// 1.9:1), so the light theme takes darker ones, close to macOS's
+/// increased-contrast colours. Text keeps the theme's colour wherever it
+/// can; these also hold 4.5:1 for the few words drawn in them.
+pub fn rgb(light: Light, dark: bool) -> [u8; 3] {
+    match (light, dark) {
+        (Light::Green, false) => [0x1B, 0x7A, 0x36],
+        (Light::Amber, false) => [0xA8, 0x4A, 0x00],
+        (Light::Red, false) => [0xC4, 0x12, 0x1E],
+        (Light::Grey, false) => [0x6A, 0x6A, 0x70],
+        (Light::Green, true) => [0x30, 0xD1, 0x58],
+        (Light::Amber, true) => [0xFF, 0x9F, 0x0A],
+        (Light::Red, true) => [0xFF, 0x6B, 0x61],
+        (Light::Grey, true) => [0x98, 0x98, 0x9D],
+    }
+}
+
+/// The WCAG contrast ratio of two sRGB colours, 1 to 21.
+#[cfg(test)]
+pub fn contrast(a: [u8; 3], b: [u8; 3]) -> f64 {
+    fn luminance([r, g, b]: [u8; 3]) -> f64 {
+        let channel = |c: u8| {
+            let c = f64::from(c) / 255.0;
+            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+    }
+    let (la, lb) = (luminance(a), luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
 /// The clock's light and word.
 pub fn clock_light(clock: &ClockInfo) -> (Light, String) {
     let (light, text) = match clock.state.as_str() {
@@ -356,54 +509,235 @@ pub fn clock_source_label(source: &str) -> String {
 /// The command that brings a failed driver back.
 pub const RESTART_CORE_AUDIO: &str = "sudo killall coreaudiod";
 
-/// The driver's light and word: red when missing or failed.
+/// The driver's light and word: whether the Core Audio device is there and
+/// ready, whether or not anything uses it. Red when missing or failed.
 pub fn driver_light(driver: &DriverInfo) -> (Light, &'static str) {
     if driver.faulted {
         (Light::Red, "Failed")
     } else if driver.connected {
-        (Light::Green, "Connected")
+        (Light::Green, "Ready")
     } else {
         (Light::Red, "Not connected")
     }
 }
 
-/// The audio's light and word: red when a failed driver silences it, amber
-/// when it flows with recent dropouts, or while the driver is there but
-/// holds the audio back.
-pub fn audio_light(driver: &DriverInfo) -> (Light, &'static str) {
-    if driver.faulted {
-        (Light::Red, "Silent")
-    } else if driver.audio_flowing && driver.audio_trouble {
-        (Light::Amber, "Dropouts")
-    } else if driver.audio_flowing {
-        (Light::Green, "Flowing")
-    } else if driver.connected {
-        (Light::Amber, "Stopped")
-    } else {
-        (Light::Grey, "Stopped")
-    }
-}
-
-/// What the audio light means now, for its hover.
-pub fn audio_hover(driver: &DriverInfo) -> String {
-    if driver.faulted {
+/// What the driver light means now.
+pub fn driver_detail(driver: &DriverInfo) -> String {
+    let what = if driver.faulted {
         format!(
             "The driver has failed: every input and return is silent. Restart Core Audio with \
              {RESTART_CORE_AUDIO} in Terminal."
         )
-    } else if driver.audio_flowing && driver.audio_trouble {
-        "Audio flows, but with dropouts or other problems in the last 30 seconds: see the \
-         warnings."
-            .to_owned()
-    } else if driver.io_running && !driver.audio_flowing {
-        "An application is using OpenVirtualSoundcard, but the driver holds the audio back: \
-         inputs and returns are silent. See the warnings."
-            .to_owned()
-    } else if driver.io_running {
-        "An application is playing or recording through OpenVirtualSoundcard.".to_owned()
+    } else if driver.connected {
+        "The Core Audio device is loaded and connected: applications can use it.".to_owned()
     } else {
-        "No application is using OpenVirtualSoundcard right now.".to_owned()
+        "The Core Audio driver is not connected: the device does not appear in applications."
+            .to_owned()
+    };
+    if driver.detail.is_empty() { what } else { format!("{what}\n{}", driver.detail) }
+}
+
+/// The client light: whether an application plays or records through the
+/// device, and how that goes. Apart from the driver's, so that a ready
+/// device nobody uses is never read as audio flowing. Grey without a
+/// client; red when one plays but the audio is held back or the driver
+/// failed (audio down now); amber with recent dropouts.
+pub fn client_light(driver: &DriverInfo) -> (Light, &'static str) {
+    if driver.faulted {
+        (Light::Red, "Silent")
+    } else if !driver.io_running {
+        (Light::Grey, "None")
+    } else if !driver.audio_flowing {
+        (Light::Red, "Held back")
+    } else if driver.audio_trouble {
+        (Light::Amber, "Dropouts")
+    } else {
+        (Light::Green, "Active")
     }
+}
+
+/// Where the returns can be checked: this app sees what it sends, not
+/// whether it arrives.
+pub const DESTINATION_METERS: &str = "Whether the returns arrive shows on the receiving \
+    devices' meters: the console's inputs, or Dante Controller.";
+
+/// What the client light means now.
+pub fn client_detail(driver: &DriverInfo) -> String {
+    match client_light(driver).1 {
+        "Silent" => format!(
+            "The driver has failed: every input and return is silent. Restart Core Audio with \
+             {RESTART_CORE_AUDIO} in Terminal."
+        ),
+        "None" if driver.connected => "No application is playing or recording through \
+                                       OpenVirtualSoundcard. The driver is ready: audio flows \
+                                       once one starts."
+            .to_owned(),
+        "None" => "No application is playing or recording through OpenVirtualSoundcard.".to_owned(),
+        "Held back" => "An application is using OpenVirtualSoundcard, but the driver holds the \
+                        audio back: inputs and returns are silent. See the warnings."
+            .to_owned(),
+        "Dropouts" => format!(
+            "An application plays or records, with dropouts or other problems in the last 30 \
+             seconds: see the warnings. {DESTINATION_METERS}"
+        ),
+        _ => format!(
+            "An application is playing or recording through OpenVirtualSoundcard. \
+             {DESTINATION_METERS}"
+        ),
+    }
+}
+
+/// Whether a receive channel is subscribed but gets no audio.
+pub fn rx_fault(channel: &RxChannelStatus) -> bool {
+    channel.source.is_some() && !channel.receiving
+}
+
+/// The receive channels at a glance.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RxSummary {
+    pub channels: usize,
+    /// Channels with a subscription.
+    pub subscribed: usize,
+    /// Subscribed channels that receive audio.
+    pub receiving: usize,
+    /// The indices of the subscribed channels without audio.
+    pub faults: Vec<usize>,
+}
+
+pub fn rx_summary(device: &DeviceStatus) -> RxSummary {
+    let channels = &device.rx_channels;
+    RxSummary {
+        channels: channels.len(),
+        subscribed: channels.iter().filter(|c| c.source.is_some()).count(),
+        receiving: channels.iter().filter(|c| c.source.is_some() && c.receiving).count(),
+        faults: channels.iter().enumerate().filter(|(_, c)| rx_fault(c)).map(|(i, _)| i).collect(),
+    }
+}
+
+/// The receive light: subscribed channels receiving, as `63/64`. Grey
+/// without subscriptions or a running engine, green when all receive, red
+/// when none does, amber in between.
+pub fn receive_light(device: Option<&DeviceStatus>) -> (Light, String) {
+    let Some(device) = device else { return (Light::Grey, "Off".to_owned()) };
+    let s = rx_summary(device);
+    let light = match (s.subscribed, s.receiving) {
+        (0, _) => return (Light::Grey, "None".to_owned()),
+        (n, r) if r == n => Light::Green,
+        (_, 0) => Light::Red,
+        _ => Light::Amber,
+    };
+    (light, format!("{}/{}", s.receiving, s.subscribed))
+}
+
+/// What the receive light means now, with the returns counted apart.
+pub fn receive_detail(device: Option<&DeviceStatus>) -> String {
+    let Some(device) = device else {
+        return "The network engine is not running: nothing is received.".to_owned();
+    };
+    let s = rx_summary(device);
+    let inputs = match s.subscribed {
+        0 => format!("None of the {} receive channels is subscribed.", s.channels),
+        n => {
+            let mut words =
+                format!("{} of {n} subscribed receive channels get audio.", s.receiving);
+            if let Some(&first) = s.faults.first() {
+                let c = &device.rx_channels[first];
+                words.push_str(&format!(
+                    " No audio on {}{}.",
+                    c.name,
+                    if s.faults.len() > 1 {
+                        format!(" and {} more", s.faults.len() - 1)
+                    } else {
+                        String::new()
+                    }
+                ));
+            }
+            words
+        }
+    };
+    let returns = match receivers(Some(device)).len() {
+        0 => "No device receives from this one.".to_owned(),
+        1 => "1 device receives from this one.".to_owned(),
+        n => format!("{n} devices receive from this one."),
+    };
+    format!("{inputs}\n{returns}")
+}
+
+/// A status light in the header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Indicator {
+    pub title: &'static str,
+    pub light: Light,
+    /// The state in a word or two, always shown.
+    pub word: String,
+    /// What it means, on hover and for VoiceOver.
+    pub detail: String,
+}
+
+/// The header's lights: the clock, the driver, the client and the receive
+/// side, each its own, so "the driver is ready", "an application plays"
+/// and "4/4 inputs receive" never share one word.
+pub fn indicators(status: Option<&Status>) -> [Indicator; 4] {
+    let indicator =
+        |title, (light, word): (Light, String), detail| Indicator { title, light, word, detail };
+    let Some(status) = status else {
+        let unknown = |title| indicator(title, (Light::Grey, "Unknown".to_owned()), String::new());
+        return [unknown("Clock"), unknown("Driver"), unknown("Client"), unknown("Receive")];
+    };
+    let driver = &status.driver;
+    let words = |(light, word): (Light, &str)| (light, word.to_owned());
+    [
+        indicator(
+            "Clock",
+            clock_light(&status.clock),
+            format!("Source: {}", clock_source_label(&status.clock.source)),
+        ),
+        indicator("Driver", words(driver_light(driver)), driver_detail(driver)),
+        indicator("Client", words(client_light(driver)), client_detail(driver)),
+        indicator(
+            "Receive",
+            receive_light(status.device.as_ref()),
+            receive_detail(status.device.as_ref()),
+        ),
+    ]
+}
+
+/// A failure to keep in view whatever the tab: what is wrong, what it
+/// affects, and how many more such problems there are.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Alert {
+    pub cause: String,
+    pub scope: &'static str,
+    pub more: usize,
+}
+
+/// The failure to keep in view, if audio is down now: a failed driver, a
+/// stopped engine, or the daemon's urgent warnings, the worst first.
+pub fn alert(status: &Status) -> Option<Alert> {
+    let (urgent, _) = split_warnings(status);
+    if status.driver.faulted {
+        return Some(Alert {
+            cause: "The Core Audio driver has failed.".to_owned(),
+            scope: "Every input and return is silent until Core Audio restarts.",
+            more: urgent.len().saturating_sub(1),
+        });
+    }
+    if !status.engine_running {
+        return Some(Alert {
+            cause: match &status.engine_error {
+                Some(e) => format!("The network engine is not running: {e}"),
+                None => "The network engine is not running.".to_owned(),
+            },
+            scope: "Nothing is sent to or received from the network.",
+            more: urgent.len(),
+        });
+    }
+    let (first, rest) = urgent.split_first()?;
+    Some(Alert {
+        cause: first.clone(),
+        scope: "Audio is down in at least one direction.",
+        more: rest.len(),
+    })
 }
 
 /// The status's warnings, as the urgent ones (audio is down now: shown in
@@ -611,6 +945,28 @@ mod tests {
     }
 
     #[test]
+    fn the_review_lists_each_changed_field() {
+        let s = settings();
+        let edited = Settings {
+            name: "studio-b".into(),
+            interface: String::new(),
+            sample_rate: 96_000,
+            lock_remote_settings: true,
+            ..settings()
+        };
+        assert_eq!(
+            change_lines(&s, &change(&s, &edited)),
+            [
+                "Name: studio-mac → studio-b",
+                "Network interface: en7 → Automatic",
+                "Sample rate: 48 kHz → 96 kHz",
+                "Remote edits: allowed → locked",
+            ]
+        );
+        assert!(change_lines(&s, &change(&s, &s)).is_empty());
+    }
+
+    #[test]
     fn restarts_are_predicted_from_the_fields() {
         let only = |f: fn(&mut SettingsChange)| {
             let mut c = SettingsChange::default();
@@ -632,8 +988,11 @@ mod tests {
         };
         assert_eq!(expected_restart(&both), Restart::Daemon);
         assert_eq!(only(|c| c.lock_remote_settings = Some(true)), Restart::None);
-        assert_eq!(interruption(Restart::None), None);
-        assert!(interruption(Restart::Daemon).unwrap().contains("10–20 seconds"));
+        assert_eq!(interruption(Restart::None, false), None);
+        assert_eq!(
+            interruption_headline(Restart::Daemon),
+            Some("Inputs and returns stop for 10–20 s.")
+        );
     }
 
     #[test]
@@ -641,16 +1000,22 @@ mod tests {
         // Either restart closes the flows other devices receive from this
         // one, not only its inputs.
         for restart in [Restart::Device, Restart::Daemon] {
-            let words = interruption(restart).unwrap();
-            assert!(words.contains("both directions"), "{words}");
-            assert!(words.contains("returns to the console"), "{words}");
+            let headline = interruption_headline(restart).unwrap();
+            assert!(headline.starts_with("Inputs and returns stop"), "{headline}");
+            let words = interruption(restart, false).unwrap();
+            assert!(words.contains("feeds other devices receive from it"), "{words}");
+            assert!(words.contains("subscribe again on their own"), "{words}");
+            // Renamed, they do not: the words must not say so.
+            let words = interruption(restart, true).unwrap();
+            assert!(!words.contains("on their own"), "{words}");
         }
-        assert!(interruption(Restart::Device).unwrap().contains("several more seconds"));
         // A new latency restarts the inputs only, and says so.
-        let words = interruption(Restart::Receive).unwrap();
-        assert!(words.contains("inputs stop for about a second"), "{words}");
+        assert_eq!(
+            interruption_headline(Restart::Receive),
+            Some("Inputs stop for about a second. Returns carry on.")
+        );
+        let words = interruption(Restart::Receive, false).unwrap();
         assert!(words.contains("returns to the console, carry on"), "{words}");
-        assert!(!words.contains("both directions"), "{words}");
     }
 
     fn device_with_flows(receivers: &[Option<&str>]) -> DeviceStatus {
@@ -688,13 +1053,91 @@ mod tests {
         assert_eq!(receivers, ["192.168.0.20", "desk"]);
         let c = confirmation(&renamed, "studio-mac", &receivers).unwrap();
         assert_eq!((c.title, c.button), ("Rename the device?", "Rename"));
-        assert!(c.text.contains("(now: 192.168.0.20, desk)"), "{}", c.text);
-        assert!(c.text.contains("\"studio-mac\""), "{}", c.text);
-        assert!(c.text.contains("Patch them again to \"vox-fx\""), "{}", c.text);
+        // The receivers are listed apart, not run into the words.
+        assert_eq!(c.receivers, ["192.168.0.20", "desk"]);
+        assert_eq!(c.receivers_heading().as_deref(), Some("2 receivers affected"));
+        let text = c.details.join(" ");
+        assert!(!text.contains("desk"), "{text}");
+        assert!(text.contains("\"studio-mac\""), "{text}");
+        assert!(text.contains("subscribed again to \"vox-fx\""), "{text}");
         // Nobody receiving now: subscriptions may still exist.
         let c = confirmation(&renamed, "studio-mac", &[]).unwrap();
-        assert!(c.text.starts_with("Devices subscribed to this device's channels lose"));
-        assert!(applied_message(&renamed, Restart::None).contains("Patch the subscriptions"));
+        assert_eq!(c.receivers_heading(), None);
+        assert!(c.details.last().unwrap().contains("may still exist"));
+        assert_eq!(applied_message(&renamed, Restart::None), "Saved. The new name applies now.");
+    }
+
+    /// The previous receivers, as many as a device can have.
+    fn names(n: usize) -> Vec<String> {
+        (1..=n).map(|i| format!("receiver-{i:02}")).collect()
+    }
+
+    #[test]
+    fn the_dialog_counts_one_or_32_receivers() {
+        let s = settings();
+        let rate = change(&s, &Settings { sample_rate: 96_000, ..settings() });
+        let one = confirmation(&rate, "studio-mac", &names(1)).unwrap();
+        assert_eq!(one.receivers_heading().as_deref(), Some("1 receiver affected"));
+        assert_eq!(one.headline, "Inputs and returns stop for 10–20 s.");
+        // As many receivers as the device takes flows: a count and a list,
+        // with none of the names in the fixed words.
+        let all = confirmation(&rate, "studio-mac", &names(32)).unwrap();
+        assert_eq!(all.receivers.len(), 32);
+        assert_eq!(all.receivers_heading().as_deref(), Some("32 receivers affected"));
+        assert!(
+            !all.headline.contains("receiver-") && !all.details.join(" ").contains("receiver-")
+        );
+        assert_eq!((all.title, all.button), ("Restart OpenVirtualSoundcard?", "Restart"));
+        // A new latency leaves the returns alone: no list.
+        let latency = change(&s, &Settings { latency_ms: 2.0, ..settings() });
+        assert!(confirmation(&latency, "studio-mac", &names(32)).unwrap().receivers.is_empty());
+    }
+
+    #[test]
+    fn a_rename_with_a_restart_says_who_to_reconnect() {
+        let s = settings();
+        let before = vec!["console-foh".to_owned()];
+        // Name and sample rate: the daemon restarts, and the receivers do
+        // not come back on their own.
+        let both =
+            change(&s, &Settings { name: "studio-b".into(), sample_rate: 96_000, ..settings() });
+        let c = confirmation(&both, "studio-mac", &before).unwrap();
+        assert_eq!(c.headline, "Inputs and returns stop for 10–20 s.");
+        assert_eq!(c.receivers, before);
+        assert!(!c.details.join(" ").contains("on their own"), "{:?}", c.details);
+        let message = applied_message(&both, Restart::Daemon);
+        assert!(
+            message.contains("10–20 seconds") && !message.contains("on their own"),
+            "{message}"
+        );
+        let task = Resubscribe::after(&both, "studio-mac", &before).unwrap();
+        assert_eq!(
+            task.text(),
+            "studio-mac → studio-b. Reconnect console-foh in Dante Controller."
+        );
+
+        // Name and latency: the inputs restart, the returns stop for the
+        // new name.
+        let both = change(&s, &Settings { name: "studio-b".into(), latency_ms: 2.0, ..settings() });
+        let c = confirmation(&both, "studio-mac", &before).unwrap();
+        assert_eq!(c.title, "Restart the inputs?");
+        assert_eq!(c.receivers, before);
+        let message = applied_message(&both, Restart::Receive);
+        assert!(!message.contains("on their own"), "{message}");
+        assert_eq!(Resubscribe::after(&both, "studio-mac", &before).unwrap().receivers, before);
+
+        // No rename, no task; a restart alone brings the receivers back.
+        let rate = change(&s, &Settings { sample_rate: 96_000, ..settings() });
+        assert_eq!(Resubscribe::after(&rate, "studio-mac", &before), None);
+        assert!(applied_message(&rate, Restart::Daemon).contains("on their own"));
+        // Many receivers: the line stays short.
+        let task = Resubscribe { old: "a".into(), new: "b".into(), receivers: names(32) };
+        assert_eq!(
+            task.text(),
+            "a → b. Reconnect receiver-01, receiver-02 and 30 more in Dante Controller."
+        );
+        let task = Resubscribe { old: "a".into(), new: "b".into(), receivers: vec![] };
+        assert!(task.text().contains("every device subscribed"));
     }
 
     #[test]
@@ -703,11 +1146,11 @@ mod tests {
         let latency = change(&s, &Settings { latency_ms: 2.0, ..settings() });
         let c = confirmation(&latency, "studio-mac", &[]).unwrap();
         assert_eq!((c.title, c.button), ("Restart the inputs?", "Restart"));
-        assert_eq!(c.text, interruption(Restart::Receive).unwrap());
+        assert_eq!(c.details, [interruption(Restart::Receive, false).unwrap()]);
         let both = change(&s, &Settings { name: "x".into(), sample_rate: 96_000, ..settings() });
         let c = confirmation(&both, "studio-mac", &[]).unwrap();
         assert_eq!(c.title, "Restart OpenVirtualSoundcard?");
-        assert!(c.text.contains("10–20 seconds") && c.text.contains("\"x\""), "{}", c.text);
+        assert!(c.headline.contains("10–20 s") && c.details.join(" ").contains("\"x\""));
         // The lock interrupts nothing.
         let lock = change(&s, &Settings { lock_remote_settings: true, ..settings() });
         assert_eq!(lock, SettingsChange { lock_remote_settings: Some(true), ..Default::default() });
@@ -721,10 +1164,11 @@ mod tests {
         assert!(applied_message(&none, Restart::Receive).contains("carried on"));
         assert!(applied_message(&none, Restart::Device).contains("a second or two"));
         assert!(applied_message(&none, Restart::Daemon).contains("10–20 seconds"));
+        assert!(applied_message(&none, Restart::Daemon).contains("on their own"));
         let lock = |on| SettingsChange { lock_remote_settings: Some(on), ..Default::default() };
         assert!(applied_message(&lock(true), Restart::None).contains("can no longer"));
         assert!(applied_message(&lock(false), Restart::None).contains("again"));
-        assert_eq!(lock_label(true), "Locked");
+        assert_eq!(lock_label(true), "Remote edits locked");
     }
 
     #[test]
@@ -845,28 +1289,140 @@ mod tests {
             audio_trouble: false,
             detail: String::new(),
         };
-        assert_eq!(driver_light(&driver(true, false)).0, Light::Green);
+        assert_eq!(driver_light(&driver(true, true)), (Light::Green, "Ready"));
         assert_eq!(driver_light(&driver(false, false)).0, Light::Red);
-        assert_eq!(audio_light(&driver(true, true)), (Light::Green, "Flowing"));
-        assert_eq!(audio_light(&driver(true, false)), (Light::Amber, "Stopped"));
-        assert_eq!(audio_light(&driver(false, false)), (Light::Grey, "Stopped"));
 
-        // A failed driver is red, with the way back on hover.
+        // A failed driver is red, with the way back.
         let failed = DriverInfo { faulted: true, ..driver(true, false) };
         assert_eq!(driver_light(&failed), (Light::Red, "Failed"));
-        assert_eq!(audio_light(&failed), (Light::Red, "Silent"));
-        assert!(audio_hover(&failed).contains(RESTART_CORE_AUDIO));
+        assert_eq!(client_light(&failed), (Light::Red, "Silent"));
+        assert!(driver_detail(&failed).contains(RESTART_CORE_AUDIO));
         // Audio that flows with recent problems is amber.
         let troubled = DriverInfo { audio_trouble: true, io_running: true, ..driver(true, true) };
-        assert_eq!(audio_light(&troubled), (Light::Amber, "Dropouts"));
-        assert!(audio_hover(&troubled).contains("dropouts"));
-        // Held back while an application plays: amber, and said so.
+        assert_eq!(client_light(&troubled), (Light::Amber, "Dropouts"));
+        assert!(client_detail(&troubled).contains("dropouts"));
+        // Held back while an application plays: audio is down, red.
         let held = DriverInfo { io_running: true, ..driver(true, false) };
-        assert_eq!(audio_light(&held), (Light::Amber, "Stopped"));
-        assert!(audio_hover(&held).contains("holds the audio back"));
-        assert!(audio_hover(&driver(true, true)).starts_with("No application"));
-        let playing = DriverInfo { io_running: true, ..driver(true, true) };
-        assert!(audio_hover(&playing).starts_with("An application is playing"));
+        assert_eq!(client_light(&held), (Light::Red, "Held back"));
+        assert!(client_detail(&held).contains("holds the audio back"));
+    }
+
+    fn rx(name: &str, source: Option<&str>, receiving: bool) -> RxChannelStatus {
+        RxChannelStatus {
+            name: name.into(),
+            source: source.map(str::to_owned),
+            state: if receiving { "receiving".into() } else { String::new() },
+            receiving,
+        }
+    }
+
+    fn status_with(driver: DriverInfo, device: Option<DeviceStatus>) -> Status {
+        Status {
+            protocol: PROTOCOL_VERSION,
+            version: "0.1.0".into(),
+            engine_running: device.is_some(),
+            engine_error: None,
+            device,
+            clock: ClockInfo {
+                source: "ptp".into(),
+                state: "Locked".into(),
+                locked: true,
+                leader: None,
+                offset_ns: 0,
+                path_delay_ns: 0,
+                freq_offset_ppm: 0.0,
+            },
+            driver,
+            warnings: vec![],
+            urgent_warnings: 0,
+            earlier: vec![],
+        }
+    }
+
+    fn ready(io_running: bool) -> DriverInfo {
+        DriverInfo {
+            connected: true,
+            io_running,
+            audio_flowing: true,
+            faulted: false,
+            audio_trouble: false,
+            detail: String::new(),
+        }
+    }
+
+    #[test]
+    fn no_client_no_routes_and_active_routes_read_apart() {
+        // The words shown, without hovering: driver, client, receive.
+        let words = |status: &Status| -> Vec<String> {
+            indicators(Some(status))[1..].iter().map(|i| i.word.clone()).collect()
+        };
+        let mut device = device_with_flows(&[]);
+        // No client: the driver is ready, nothing plays, and that is not
+        // green.
+        let none = status_with(ready(false), Some(device.clone()));
+        assert_eq!(words(&none), ["Ready", "None", "None"]);
+        let client = &indicators(Some(&none))[2];
+        assert_eq!(client.light, Light::Grey);
+        assert!(client.detail.starts_with("No application"), "{}", client.detail);
+        // A client, but no route subscribed.
+        let no_routes = status_with(ready(true), Some(device.clone()));
+        assert_eq!(words(&no_routes), ["Ready", "Active", "None"]);
+        assert_eq!(indicators(Some(&no_routes))[3].light, Light::Grey);
+        assert!(indicators(Some(&no_routes))[2].detail.contains("receiving devices' meters"));
+        // A client and routes receiving: the routes are counted apart.
+        device.rx_channels = vec![
+            rx("01", Some("01@desk"), true),
+            rx("02", Some("02@desk"), true),
+            rx("03", None, false),
+        ];
+        let active = status_with(ready(true), Some(device));
+        assert_eq!(words(&active), ["Ready", "Active", "2/2"]);
+        assert_eq!(indicators(Some(&active))[3].light, Light::Green);
+        // Three different readings.
+        assert!(words(&none) != words(&no_routes) && words(&no_routes) != words(&active));
+        // Not connected: unknown, grey.
+        assert!(indicators(None).iter().all(|i| i.light == Light::Grey && i.word == "Unknown"));
+    }
+
+    #[test]
+    fn a_failure_is_kept_in_view() {
+        let mut status = status_with(ready(true), Some(device_with_flows(&[])));
+        assert_eq!(alert(&status), None);
+        // The daemon's urgent warnings: the first, and how many more.
+        status.warnings = vec!["Transmit stopped".into(), "Clock lost".into(), "Late".into()];
+        status.urgent_warnings = 2;
+        let a = alert(&status).unwrap();
+        assert_eq!((a.cause.as_str(), a.more), ("Transmit stopped", 1));
+        // A failed driver comes first, whatever the warnings.
+        status.driver.faulted = true;
+        let a = alert(&status).unwrap();
+        assert_eq!(a.cause, "The Core Audio driver has failed.");
+        assert!(a.scope.contains("Every input and return"));
+        // A stopped engine says why.
+        let mut stopped = status_with(ready(false), None);
+        stopped.engine_error = Some("no interface en7".into());
+        let a = alert(&stopped).unwrap();
+        assert!(a.cause.ends_with("no interface en7"), "{}", a.cause);
+    }
+
+    #[test]
+    fn the_colours_are_readable_in_both_themes() {
+        for dark in [false, true] {
+            let background = BACKGROUND[usize::from(dark)];
+            for light in [Light::Green, Light::Amber, Light::Red, Light::Grey] {
+                let ratio = contrast(rgb(light, dark), background);
+                assert!(
+                    ratio >= 4.5,
+                    "{light:?} in the {} theme: {ratio:.2}:1",
+                    ["light", "dark"][usize::from(dark)]
+                );
+            }
+        }
+        // The critique's measurements of the old colours, for the record.
+        let old = |rgb: [u8; 3]| contrast(rgb, BACKGROUND[0]);
+        assert!((old([255, 159, 10]) - 1.94).abs() < 0.02);
+        assert!((old([52, 199, 89]) - 2.09).abs() < 0.02);
+        assert!((old([255, 69, 58]) - 3.21).abs() < 0.02);
     }
 
     #[test]
@@ -883,7 +1439,7 @@ mod tests {
             panic!("not a status");
         };
         assert_eq!(split_warnings(&status), (&["down".to_owned()][..], &["late".to_owned()][..]));
-        assert_eq!(audio_light(&status.driver).0, Light::Red);
+        assert_eq!(client_light(&status.driver).0, Light::Red);
         assert_eq!(status.earlier, ["old"]);
         // A count beyond the list (a confused daemon) takes the list.
         status.urgent_warnings = 5;

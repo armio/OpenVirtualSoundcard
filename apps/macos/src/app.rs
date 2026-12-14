@@ -1,5 +1,6 @@
-//! The window: the device and its status lights at the top, then a Status
-//! tab and a Settings tab.
+//! The window: a header with the device's name, its lock and its status
+//! lights, and whatever needs attention now; then a Status tab and a
+//! Settings tab.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -9,20 +10,32 @@ use ovsc_control::{
     DeviceStatus, InterfaceInfo, MAX_CHANNELS, Restart, Settings, SettingsChange, Status,
 };
 
-use crate::logic::{self, Light, Problem};
+use crate::logic::{self, Indicator, Light, Problem};
 use crate::worker::{Command, Event, Worker};
 
 /// How long after a change that restarts the daemon its absence reads as
 /// the restart rather than as a problem.
 const RESTART_GRACE: Duration = Duration::from_secs(40);
 
-/// The width of each status light in the header.
+/// The least width of each status light in the header.
 const INDICATOR_WIDTH: f32 = 112.0;
+
+/// Text sizes: labels (a light's title, a row's name) and values (a
+/// light's word), and the device's name.
+const LABEL_SIZE: f32 = 13.0;
+const VALUE_SIZE: f32 = 15.0;
+const NAME_SIZE: f32 = 18.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Status,
     Settings,
+}
+
+/// A place in the Status tab to bring into view.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Diagnostics,
 }
 
 /// The connection, as far as the UI knows.
@@ -39,6 +52,24 @@ struct Form {
     edited: Settings,
 }
 
+/// A change waiting for the user to accept what it interrupts.
+struct Pending {
+    change: SettingsChange,
+    confirmation: logic::Confirmation,
+    /// Whether the dialog has been drawn yet: Cancel takes the focus then.
+    shown: bool,
+}
+
+/// What a sent change was sent against, for the words once it is applied.
+#[derive(Default)]
+struct Sent {
+    change: SettingsChange,
+    /// The device's name before the change.
+    name: String,
+    /// Who received from the device before the change.
+    receivers: Vec<String>,
+}
+
 pub struct App {
     worker: Worker,
     tab: Tab,
@@ -47,17 +78,22 @@ pub struct App {
     /// Once the settings were read.
     form: Option<Form>,
     /// A change waiting for the user to accept what it interrupts.
-    confirm: Option<(SettingsChange, logic::Confirmation)>,
+    confirm: Option<Pending>,
     /// A change was sent and is not answered yet.
     applying: bool,
-    /// The change sent last, for the words once it is applied.
-    sent: SettingsChange,
+    /// The change sent last.
+    sent: Sent,
     /// What became of the last change.
-    outcome: Option<Result<&'static str, String>>,
+    outcome: Option<Result<String, String>>,
+    /// The receivers to subscribe again after a rename, until the user is
+    /// done with them.
+    resubscribe: Option<logic::Resubscribe>,
     /// The next settings follow an applied change: they replace the edit.
     take_next: bool,
     /// Until when the daemon is expected to be restarting.
     restart_until: Option<Instant>,
+    /// Where the Status tab should scroll to next.
+    scroll_to: Option<Section>,
 }
 
 impl App {
@@ -72,10 +108,12 @@ impl App {
             form: None,
             confirm: None,
             applying: false,
-            sent: SettingsChange::default(),
+            sent: Sent::default(),
             outcome: None,
+            resubscribe: None,
             take_next: false,
             restart_until: None,
+            scroll_to: None,
         }
     }
 
@@ -90,6 +128,8 @@ impl App {
                 self.connection = Connection::Up(status);
             }
             Event::Settings(new) => {
+                // The edit survives a reload, a failure and a reconnection:
+                // only an applied change replaces it.
                 let edited = match &self.form {
                     Some(form) if !self.take_next => {
                         logic::rebase(&form.current, &form.edited, &new)
@@ -102,7 +142,14 @@ impl App {
             Event::Interfaces(interfaces) => self.interfaces = interfaces,
             Event::Applied(Ok(restart)) => {
                 self.applying = false;
-                self.outcome = Some(Ok(logic::applied_message(&self.sent, restart)));
+                self.outcome = Some(Ok(logic::applied_message(&self.sent.change, restart)));
+                if let Some(task) = logic::Resubscribe::after(
+                    &self.sent.change,
+                    &self.sent.name,
+                    &self.sent.receivers,
+                ) {
+                    self.resubscribe = Some(task);
+                }
                 // Saved: the edit is the daemon's now, until it says more.
                 if let Some(form) = &mut self.form {
                     form.edited.name = form.edited.name.trim().to_owned();
@@ -132,36 +179,54 @@ impl App {
         true
     }
 
+    fn status(&self) -> Option<&Status> {
+        match &self.connection {
+            Connection::Up(status) => Some(status),
+            _ => None,
+        }
+    }
+
+    fn device(&self) -> Option<&DeviceStatus> {
+        self.status().and_then(|s| s.device.as_ref())
+    }
+
+    /// Sends `change`, noting what it was sent against.
+    fn send(&mut self, change: SettingsChange) {
+        self.applying = true;
+        self.outcome = None;
+        self.sent = Sent {
+            name: self.form.as_ref().map(|f| f.current.name.clone()).unwrap_or_default(),
+            receivers: logic::receivers(self.device()),
+            change: change.clone(),
+        };
+        self.worker.send(Command::Apply(change));
+    }
+
     fn header(&mut self, ui: &mut Ui) {
         ui.add_space(10.0);
+        // The name has a line of its own, with the lock: neither is cut
+        // short to make room for the lights.
+        let locked = self.device().is_some_and(|d| d.remote_settings_locked);
+        let name = self.device_name();
         ui.horizontal(|ui| {
-            // The name and subtitle get what the lights leave.
-            let lights = 3.0 * (INDICATOR_WIDTH + ui.spacing().item_spacing.x);
-            let width = (ui.available_width() - lights).max(120.0);
-            ui.allocate_ui_with_layout(vec2(width, 48.0), Layout::top_down(Align::Min), |ui| {
-                let name = RichText::new(self.device_name()).size(20.0).strong();
-                ui.add(egui::Label::new(name).truncate());
-                let subtitle = match &self.connection {
-                    Connection::Connecting => "Connecting…".to_owned(),
-                    Connection::Up(status)
-                        if status.device.as_ref().is_some_and(|d| d.remote_settings_locked) =>
-                    {
-                        format!("OpenVirtualSoundcard {} · settings locked", status.version)
-                    }
-                    Connection::Up(status) => format!("OpenVirtualSoundcard {}", status.version),
-                    Connection::Down(_) if self.restarting(ui.ctx()) => "Restarting…".to_owned(),
-                    Connection::Down(Problem::Version { .. }) => "Different version".to_owned(),
-                    Connection::Down(_) => "Not connected".to_owned(),
-                };
-                ui.add(egui::Label::new(RichText::new(subtitle).weak()).truncate());
-            });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                for (title, light, hover) in self.lights().into_iter().rev() {
-                    indicator(ui, title, &light, &hover);
+                if locked {
+                    badge(ui, &format!("🔒 {}", logic::lock_label(true)));
                 }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    let name = RichText::new(name).size(NAME_SIZE).strong();
+                    ui.add(egui::Label::new(name).truncate());
+                });
             });
         });
-        ui.add_space(8.0);
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            for light in logic::indicators(self.status()) {
+                indicator(ui, &light);
+            }
+        });
+        ui.add_space(6.0);
+        self.pinned(ui);
         ui.horizontal(|ui| {
             let was = self.tab;
             ui.selectable_value(&mut self.tab, Tab::Status, RichText::new("Status").size(14.0));
@@ -174,36 +239,8 @@ impl App {
         ui.add_space(6.0);
     }
 
-    /// The Clock, Driver and Audio lights, each with its word and more to
-    /// show on hover.
-    fn lights(&self) -> [(&'static str, (Light, String), String); 3] {
-        let Connection::Up(status) = &self.connection else {
-            let unknown = || (Light::Grey, "Unknown".to_owned());
-            return [
-                ("Clock", unknown(), String::new()),
-                ("Driver", unknown(), String::new()),
-                ("Audio", unknown(), String::new()),
-            ];
-        };
-        let driver = &status.driver;
-        let (driver_light, driver_word) = logic::driver_light(driver);
-        let (audio_light, audio_word) = logic::audio_light(driver);
-        let audio_hover = logic::audio_hover(driver);
-        [
-            (
-                "Clock",
-                logic::clock_light(&status.clock),
-                format!("Source: {}", logic::clock_source_label(&status.clock.source)),
-            ),
-            ("Driver", (driver_light, driver_word.to_owned()), driver.detail.clone()),
-            ("Audio", (audio_light, audio_word.to_owned()), audio_hover),
-        ]
-    }
-
     fn device_name(&self) -> String {
-        if let Connection::Up(status) = &self.connection
-            && let Some(device) = &status.device
-        {
+        if let Some(device) = self.device() {
             return device.name.clone();
         }
         match &self.form {
@@ -212,118 +249,168 @@ impl App {
         }
     }
 
-    /// What keeps the app from working, above either tab.
-    fn connection_notice(&self, ui: &mut Ui) {
+    /// What needs attention now, under the header whatever the tab and
+    /// however far it scrolled: the connection, a failure, and the
+    /// receivers to subscribe again after a rename.
+    fn pinned(&mut self, ui: &mut Ui) {
+        let restarting = self.restarting(ui.ctx());
         match &self.connection {
-            Connection::Up(_) => {}
-            Connection::Down(_) if self.restarting(ui.ctx()) => notice(ui, Light::Amber, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("OpenVirtualSoundcard is restarting. Audio returns in 10–20 seconds.");
-                });
-            }),
             Connection::Connecting => {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label("Connecting to OpenVirtualSoundcard…");
                 });
+                ui.add_space(6.0);
             }
-            Connection::Down(problem) => notice(ui, Light::Red, |ui| {
+            Connection::Down(_) if restarting => notice(ui, Light::Grey, "↻", |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("OpenVirtualSoundcard is restarting. Audio returns in 10–20 seconds.");
+                });
+            }),
+            Connection::Down(problem) => notice(ui, Light::Red, "✖", |ui| {
                 ui.label(RichText::new(problem.message()).strong());
                 if let Some(hint) = problem.hint() {
+                    ui.label(hint);
+                }
+                if let Some(command) = problem.command() {
                     ui.horizontal(|ui| {
-                        ui.label(hint);
-                        if let Some(command) = problem.command()
-                            && ui.small_button("Copy").clicked()
-                        {
+                        ui.label(RichText::new(command).monospace());
+                        if ui.small_button("Copy").clicked() {
                             ui.ctx().copy_text(command.to_owned());
                         }
                     });
                 }
-                if let Some(command) = problem.command() {
-                    ui.label(RichText::new(command).monospace());
-                }
             }),
+            Connection::Up(status) => {
+                if let Some(alert) = logic::alert(status) {
+                    let mut open = false;
+                    notice(ui, Light::Red, "✖", |ui| {
+                        ui.add(egui::Label::new(RichText::new(&alert.cause).strong()).wrap());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(alert.scope);
+                            if alert.more > 0 {
+                                ui.label(format!("+{} more.", alert.more));
+                            }
+                            open = ui.small_button("View diagnostics").clicked();
+                        });
+                    });
+                    if open {
+                        self.tab = Tab::Status;
+                        self.scroll_to = Some(Section::Diagnostics);
+                    }
+                }
+            }
+        }
+        if let Some(task) = &self.resubscribe {
+            let mut done = false;
+            notice(ui, Light::Amber, "⚠", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(task.text()).strong());
+                    done = ui.small_button("Done").clicked();
+                });
+            });
+            if done {
+                self.resubscribe = None;
+            }
         }
     }
 
-    fn status_tab(&self, ui: &mut Ui) {
+    fn status_tab(&mut self, ui: &mut Ui) {
+        let scroll_to = self.scroll_to.take();
         let Connection::Up(status) = &self.connection else { return };
         // Audio down now first, in red; then what is worth a look.
         let (urgent, other) = logic::split_warnings(status);
-        if !urgent.is_empty() {
-            notice(ui, Light::Red, |ui| {
-                for warning in urgent {
-                    ui.label(RichText::new(format!("⚠ {warning}")).strong());
-                }
-                if status.driver.faulted {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(logic::RESTART_CORE_AUDIO).monospace());
-                        if ui.small_button("Copy").clicked() {
-                            ui.ctx().copy_text(logic::RESTART_CORE_AUDIO.to_owned());
+        let diagnostics = ui
+            .scope(|ui| {
+                if !urgent.is_empty() {
+                    notice(ui, Light::Red, "✖", |ui| {
+                        for warning in urgent {
+                            ui.add(egui::Label::new(RichText::new(warning).strong()).wrap());
+                        }
+                        if status.driver.faulted {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(logic::RESTART_CORE_AUDIO).monospace());
+                                if ui.small_button("Copy").clicked() {
+                                    ui.ctx().copy_text(logic::RESTART_CORE_AUDIO.to_owned());
+                                }
+                            });
                         }
                     });
                 }
-            });
-        }
-        if !other.is_empty() {
-            notice(ui, Light::Amber, |ui| {
-                for warning in other {
-                    ui.label(RichText::new(format!("⚠ {warning}")).strong());
+                if !other.is_empty() {
+                    notice(ui, Light::Amber, "⚠", |ui| {
+                        for warning in other {
+                            ui.add(egui::Label::new(RichText::new(warning).strong()).wrap());
+                        }
+                    });
                 }
-            });
-        }
-        if !status.engine_running {
-            notice(ui, Light::Red, |ui| {
-                ui.label(RichText::new("The network engine is not running.").strong());
-                if let Some(error) = &status.engine_error {
-                    ui.label(error);
+                if !status.engine_running {
+                    notice(ui, Light::Red, "✖", |ui| {
+                        ui.label(RichText::new("The network engine is not running.").strong());
+                        if let Some(error) = &status.engine_error {
+                            ui.label(error);
+                        }
+                    });
                 }
-            });
+            })
+            .response;
+        if scroll_to == Some(Section::Diagnostics) {
+            diagnostics.scroll_to_me(Some(Align::TOP));
         }
-        ui.columns(2, |columns| {
-            section(&mut columns[0], "Device", |ui| match &status.device {
-                Some(device) => device_rows(ui, device),
-                None => {
-                    ui.label(RichText::new("Not running.").weak());
-                }
-            });
-            section(&mut columns[1], "Clock", |ui| {
-                let clock = &status.clock;
-                rows(
-                    ui,
-                    "clock",
-                    &[
-                        ("Source", logic::clock_source_label(&clock.source)),
-                        ("State", logic::clock_light(clock).1),
-                        ("Leader", clock.leader.clone().unwrap_or_else(|| "None".to_owned())),
-                        ("Offset", logic::micros_label(clock.offset_ns)),
-                        ("Network delay", logic::micros_label(clock.path_delay_ns)),
-                        ("Rate", logic::ppm_label(clock.freq_offset_ppm)),
-                    ],
-                );
-            });
-        });
-        if let Some(device) = &status.device {
-            section(ui, "Receive channels", |ui| rx_table(ui, device));
-            section(ui, "Transmit", |ui| tx_table(ui, device));
-            ui.columns(2, |columns| {
-                section(&mut columns[0], "Packets", |ui| {
-                    let p = device.packets;
+        pair(
+            ui,
+            |ui| {
+                section(ui, "Device", |ui| match &status.device {
+                    Some(device) => device_rows(ui, device),
+                    None => {
+                        ui.label(RichText::new("Not running.").weak());
+                    }
+                });
+            },
+            |ui| {
+                section(ui, "Clock", |ui| {
+                    let clock = &status.clock;
                     rows(
                         ui,
-                        "packets",
+                        "clock",
                         &[
-                            ("Sent", logic::count_label(p.tx)),
-                            ("Sent without audio", logic::count_label(p.tx_underruns)),
-                            ("Received", logic::count_label(p.rx)),
-                            ("Arrived too late", logic::count_label(p.rx_late)),
-                            ("Lost", logic::count_label(p.rx_lost)),
+                            ("Source", logic::clock_source_label(&clock.source)),
+                            ("State", logic::clock_light(clock).1),
+                            ("Leader", clock.leader.clone().unwrap_or_else(|| "None".to_owned())),
+                            ("Offset", logic::micros_label(clock.offset_ns)),
+                            ("Network delay", logic::micros_label(clock.path_delay_ns)),
+                            ("Rate", logic::ppm_label(clock.freq_offset_ppm)),
                         ],
                     );
                 });
-                section(&mut columns[1], "Core Audio driver", |ui| driver_rows(ui, status));
-            });
+            },
+        );
+        if let Some(device) = &status.device {
+            section(ui, "Receive channels", |ui| rx_table(ui, device));
+            section(ui, "Transmit", |ui| tx_table(ui, device));
+            pair(
+                ui,
+                |ui| {
+                    section(ui, "Packets", |ui| {
+                        let p = device.packets;
+                        rows(
+                            ui,
+                            "packets",
+                            &[
+                                ("Sent", logic::count_label(p.tx)),
+                                ("Sent without audio", logic::count_label(p.tx_underruns)),
+                                ("Received", logic::count_label(p.rx)),
+                                ("Arrived too late", logic::count_label(p.rx_late)),
+                                ("Lost", logic::count_label(p.rx_lost)),
+                            ],
+                        );
+                    });
+                },
+                |ui| {
+                    section(ui, "Core Audio driver", |ui| driver_rows(ui, status));
+                },
+            );
         } else {
             section(ui, "Core Audio driver", |ui| driver_rows(ui, status));
         }
@@ -334,8 +421,20 @@ impl App {
                 }
             });
         }
+        section(ui, "About", |ui| {
+            rows(
+                ui,
+                "about",
+                &[
+                    ("App version", env!("CARGO_PKG_VERSION").to_owned()),
+                    ("Daemon version", status.version.clone()),
+                    ("Control protocol", status.protocol.to_string()),
+                ],
+            );
+        });
     }
 
+    /// The settings form; what it changes, and Apply, are in the footer.
     fn settings_tab(&mut self, ui: &mut Ui) {
         let up = matches!(self.connection, Connection::Up(_));
         let Some(form) = &mut self.form else {
@@ -355,38 +454,63 @@ impl App {
         });
         if form.edited != before {
             self.outcome = None;
+            // The footer was drawn before this edit.
+            ui.ctx().request_repaint();
         }
+    }
 
+    /// The footer of the Settings tab, which does not scroll: the change
+    /// under review, what it cuts, what became of the last one, and Revert
+    /// and Apply.
+    fn settings_footer(&mut self, ui: &mut Ui) {
+        let Some(form) = &self.form else { return };
+        let up = matches!(self.connection, Connection::Up(_));
+        let usable = up && !self.applying;
         let change = logic::change(&form.current, &form.edited);
-        let device = match &self.connection {
-            Connection::Up(status) => status.device.as_ref(),
-            _ => None,
-        };
+        let name_problem = logic::edited_name_problem(&form.current.name, &form.edited.name);
         // Restarts and renames interrupt audio or other devices'
         // subscriptions, the returns to the console among them: say so
         // before Apply, and ask once more after it.
-        let confirmation =
-            logic::confirmation(&change, &form.current.name, &logic::receivers(device));
-        ui.add_space(6.0);
+        let receivers = logic::receivers(self.device());
+        let confirmation = logic::confirmation(&change, &form.current.name, &receivers);
+        let lines = logic::change_lines(&form.current, &change);
+        ui.add_space(8.0);
         if let Some(c) = &confirmation {
-            ui.label(RichText::new(&c.text).color(color(Light::Amber)));
+            notice(ui, Light::Amber, "⚠", |ui| {
+                ui.label(RichText::new(&c.headline).strong());
+                if let Some(heading) = c.receivers_heading() {
+                    ui.label(heading);
+                }
+            });
+        }
+        match &self.outcome {
+            Some(Ok(message)) => notice(ui, Light::Green, "✔", |ui| {
+                ui.add(egui::Label::new(message.as_str()).wrap());
+            }),
+            Some(Err(message)) => notice(ui, Light::Red, "✖", |ui| {
+                ui.add(egui::Label::new(message.as_str()).wrap());
+            }),
+            None => {}
         }
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let apply = usable && !change.is_empty() && name_problem.is_none();
                 if ui.add_enabled(apply, egui::Button::new("Apply")).clicked() {
-                    match &confirmation {
-                        Some(c) => self.confirm = Some((change.clone(), c.clone())),
-                        None => {
-                            self.applying = true;
-                            self.outcome = None;
-                            self.sent = change.clone();
-                            self.worker.send(Command::Apply(change.clone()));
+                    match confirmation {
+                        Some(confirmation) => {
+                            self.confirm = Some(Pending {
+                                change: change.clone(),
+                                confirmation,
+                                shown: false,
+                            });
                         }
+                        None => self.send(change.clone()),
                     }
                 }
                 let revert = !self.applying && !change.is_empty();
-                if ui.add_enabled(revert, egui::Button::new("Revert")).clicked() {
+                if ui.add_enabled(revert, egui::Button::new("Revert")).clicked()
+                    && let Some(form) = &mut self.form
+                {
                     form.edited = form.current.clone();
                     self.outcome = None;
                     self.worker.send(Command::Reload);
@@ -395,35 +519,81 @@ impl App {
                     ui.label("Applying…");
                     ui.spinner();
                 }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    let summary = match lines.len() {
+                        0 => "No changes.".to_owned(),
+                        1 => lines[0].clone(),
+                        n => format!("{n} changes"),
+                    };
+                    let label = egui::Label::new(RichText::new(summary).weak()).truncate();
+                    let response = ui.add(label);
+                    if lines.len() > 1 {
+                        response.on_hover_text(lines.join("\n"));
+                    }
+                });
             });
         });
-        match &self.outcome {
-            Some(Ok(message)) => {
-                ui.label(RichText::new(*message).color(color(Light::Green)));
+        if lines.len() > 1 {
+            for line in &lines {
+                ui.label(RichText::new(line).weak().size(LABEL_SIZE));
             }
-            Some(Err(message)) => {
-                ui.label(RichText::new(message).color(color(Light::Red)));
-            }
-            None => {}
         }
+        ui.add_space(8.0);
     }
 
     /// Asks before a change that interrupts audio or other devices'
-    /// subscriptions: a restart or a new name.
+    /// subscriptions: a restart or a new name. The title, what it cuts and
+    /// the buttons stay put; the details and the receivers scroll. Cancel
+    /// has the focus, and Escape or a click outside cancels.
     fn confirm_change(&mut self, ctx: &egui::Context) {
-        let Some((_, confirmation)) = &self.confirm else { return };
+        let Some(pending) = &mut self.confirm else { return };
+        let first = !pending.shown;
+        pending.shown = true;
+        let confirmation = &pending.confirmation;
         let mut accept = None;
+        // What the details and the list may take of the window's height.
+        let room = (ctx.content_rect().height() - 260.0).max(120.0);
         let modal = egui::Modal::new(egui::Id::new("confirm-change")).show(ctx, |ui| {
-            ui.set_width(380.0);
-            ui.label(RichText::new(confirmation.title).strong().size(15.0));
-            ui.add_space(4.0);
-            ui.label(&confirmation.text);
-            ui.add_space(12.0);
+            ui.set_width(400.0);
+            ui.label(RichText::new(confirmation.title).strong().size(VALUE_SIZE));
+            ui.add_space(6.0);
+            notice(ui, Light::Amber, "⚠", |ui| {
+                ui.add(egui::Label::new(RichText::new(&confirmation.headline).strong()).wrap());
+            });
+            egui::ScrollArea::vertical()
+                .id_salt("confirm-details")
+                .max_height(room * 0.5)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for paragraph in &confirmation.details {
+                        ui.add(egui::Label::new(paragraph.as_str()).wrap());
+                        ui.add_space(4.0);
+                    }
+                });
+            if let Some(heading) = confirmation.receivers_heading() {
+                ui.add_space(4.0);
+                ui.label(RichText::new(heading).strong());
+                egui::ScrollArea::vertical()
+                    .id_salt("confirm-receivers")
+                    .max_height(room * 0.5)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for receiver in &confirmation.receivers {
+                            ui.label(format!("• {receiver}"));
+                        }
+                    });
+            }
+            ui.add_space(8.0);
+            ui.separator();
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button(confirmation.button).clicked() {
                     accept = Some(true);
                 }
-                if ui.button("Cancel").clicked() {
+                let cancel = ui.button("Cancel");
+                if first {
+                    cancel.request_focus();
+                }
+                if cancel.clicked() {
                     accept = Some(false);
                 }
             });
@@ -433,11 +603,8 @@ impl App {
         }
         match accept {
             Some(true) => {
-                if let Some((change, _)) = self.confirm.take() {
-                    self.applying = true;
-                    self.outcome = None;
-                    self.sent = change.clone();
-                    self.worker.send(Command::Apply(change));
+                if let Some(pending) = self.confirm.take() {
+                    self.send(pending.change);
                 }
             }
             Some(false) => self.confirm = None,
@@ -456,10 +623,12 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         egui::Panel::top("header").show(ui, |ui| self.header(ui));
+        if self.tab == Tab::Settings && self.form.is_some() {
+            egui::Panel::bottom("review").show(ui, |ui| self.settings_footer(ui));
+        }
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 ui.add_space(4.0);
-                self.connection_notice(ui);
                 match self.tab {
                     Tab::Status => self.status_tab(ui),
                     Tab::Settings => self.settings_tab(ui),
@@ -468,6 +637,21 @@ impl eframe::App for App {
             });
         });
         self.confirm_change(ui.ctx());
+    }
+}
+
+/// A form row's label, which names the control after it for VoiceOver.
+fn field_label(ui: &mut Ui, text: &str) -> egui::Id {
+    ui.label(text).id
+}
+
+/// Tells VoiceOver what is wrong with `response`'s value, after its label
+/// and value.
+fn describe(ui: &Ui, response: &egui::Response, description: Option<&str>) {
+    if let Some(description) = description {
+        ui.ctx().accesskit_node_builder(response.id, |node| {
+            node.set_description(description);
+        });
     }
 }
 
@@ -480,65 +664,83 @@ fn settings_form(
 ) {
     let Form { current, edited } = form;
     egui::Grid::new("settings").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
-        ui.label("Device name");
+        let label = field_label(ui, "Device name");
         ui.vertical(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut edited.name)
-                    .desired_width(240.0)
-                    .char_limit(logic::MAX_NAME_LEN),
-            );
+            let response = ui
+                .add(
+                    egui::TextEdit::singleline(&mut edited.name)
+                        .desired_width(240.0)
+                        .char_limit(logic::MAX_NAME_LEN),
+                )
+                .labelled_by(label);
+            describe(ui, &response, name_problem);
             match name_problem {
-                Some(problem) => ui.label(RichText::new(problem).small().color(color(Light::Red))),
-                None => ui.label(RichText::new("Shown in Dante Controller.").small().weak()),
-            };
+                Some(problem) => {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("✖").color(color(ui, Light::Red)));
+                        ui.label(RichText::new(problem).size(LABEL_SIZE));
+                    });
+                }
+                None => {
+                    ui.label(RichText::new("Shown in Dante Controller.").small().weak());
+                }
+            }
         });
         ui.end_row();
 
-        ui.label("Network interface");
+        let label = field_label(ui, "Network interface");
         let choices = logic::interface_choices(interfaces, &[&current.interface, &edited.interface]);
         let selected = choices
             .iter()
             .find(|(value, _)| *value == edited.interface)
             .map_or_else(|| edited.interface.clone(), |(_, label)| label.clone());
-        egui::ComboBox::from_id_salt("interface").width(340.0).selected_text(selected).show_ui(
-            ui,
-            |ui| {
+        egui::ComboBox::from_id_salt("interface")
+            .width(340.0)
+            .selected_text(selected)
+            .show_ui(ui, |ui| {
                 for (value, label) in choices {
                     ui.selectable_value(&mut edited.interface, value, label);
                 }
-            },
-        );
+            })
+            .response
+            .labelled_by(label);
         ui.end_row();
 
-        ui.label("Sample rate");
+        let label = field_label(ui, "Sample rate");
         egui::ComboBox::from_id_salt("rate")
             .selected_text(logic::rate_label(edited.sample_rate))
             .show_ui(ui, |ui| {
                 for rate in logic::rate_choices(current.sample_rate) {
                     ui.selectable_value(&mut edited.sample_rate, rate, logic::rate_label(rate));
                 }
-            });
+            })
+            .response
+            .labelled_by(label);
         ui.end_row();
 
-        ui.label("Bit depth");
+        let label = field_label(ui, "Bit depth");
         egui::ComboBox::from_id_salt("bits")
             .selected_text(logic::bits_label(edited.bits_per_sample))
             .show_ui(ui, |ui| {
                 for bits in logic::bits_choices(current.bits_per_sample) {
                     ui.selectable_value(&mut edited.bits_per_sample, bits, logic::bits_label(bits));
                 }
-            });
+            })
+            .response
+            .labelled_by(label);
         ui.end_row();
 
-        ui.label("Receive channels");
-        ui.add(egui::DragValue::new(&mut edited.rx_channels).range(1..=MAX_CHANNELS));
+        let label = field_label(ui, "Receive channels");
+        ui.add(egui::DragValue::new(&mut edited.rx_channels).range(1..=MAX_CHANNELS))
+            .labelled_by(label);
         ui.end_row();
 
-        ui.label("Transmit channels");
-        ui.add(egui::DragValue::new(&mut edited.tx_channels).range(1..=MAX_CHANNELS));
+        let label = field_label(ui, "Transmit channels");
+        ui.add(egui::DragValue::new(&mut edited.tx_channels).range(1..=MAX_CHANNELS))
+            .labelled_by(label);
         ui.end_row();
 
-        ui.label("Latency");
+        let label = field_label(ui, "Latency");
         ui.vertical(|ui| {
             egui::ComboBox::from_id_salt("latency")
                 .selected_text(logic::latency_label(edited.latency_ms))
@@ -546,7 +748,9 @@ fn settings_form(
                     for ms in logic::latency_choices(current.latency_ms) {
                         ui.selectable_value(&mut edited.latency_ms, ms, logic::latency_label(ms));
                     }
-                });
+                })
+                .response
+                .labelled_by(label);
             ui.label(
                 RichText::new("How long received audio waits before it plays: more is safer on a busy network.")
                     .small()
@@ -555,10 +759,10 @@ fn settings_form(
         });
         ui.end_row();
 
-        ui.label("Show lock");
+        let label = field_label(ui, "Show lock");
         ui.vertical(|ui| {
             ui.set_max_width(340.0);
-            ui.checkbox(&mut edited.lock_remote_settings, "Lock settings from the network");
+            ui.checkbox(&mut edited.lock_remote_settings, "Lock remote edits").labelled_by(label);
             ui.add(egui::Label::new(RichText::new(logic::LOCK_HELP).small().weak()).wrap());
         });
         ui.end_row();
@@ -576,7 +780,7 @@ fn device_rows(ui: &mut Ui, device: &DeviceStatus) {
             ("Sample rate", logic::rate_label(device.sample_rate)),
             ("Bit depth", format!("{}-bit", device.bits_per_sample)),
             ("Latency", logic::latency_label(device.latency_ms)),
-            ("Settings from the network", logic::lock_label(device.remote_settings_locked).into()),
+            ("Show lock", logic::lock_label(device.remote_settings_locked).into()),
         ],
     );
 }
@@ -585,9 +789,10 @@ fn driver_rows(ui: &mut Ui, status: &Status) {
     let yes_no = |b: bool| if b { "Yes" } else { "No" }.to_owned();
     let driver = &status.driver;
     let mut lines = vec![
+        ("Driver", logic::driver_light(driver).1.to_owned()),
+        ("Client", logic::client_light(driver).1.to_owned()),
         ("Connected", yes_no(driver.connected)),
         ("In use", yes_no(driver.io_running)),
-        ("Audio", logic::audio_light(driver).1.to_owned()),
     ];
     if !driver.detail.is_empty() {
         lines.push(("Details", driver.detail.clone()));
@@ -607,7 +812,7 @@ fn rx_table(ui: &mut Ui, device: &DeviceStatus) {
         ui.label(RichText::new("State").weak());
         ui.end_row();
         for channel in &device.rx_channels {
-            let receiving = if channel.receiving { Some(color(Light::Green)) } else { None };
+            let receiving = channel.receiving.then(|| color(ui, Light::Green));
             dot(ui, receiving).on_hover_text(if channel.receiving {
                 "Receiving"
             } else {
@@ -627,6 +832,7 @@ fn tx_table(ui: &mut Ui, device: &DeviceStatus) {
         ui.label(RichText::new("No other device receives from this one.").weak());
         return;
     }
+    ui.add(egui::Label::new(RichText::new(logic::DESTINATION_METERS).weak()).wrap());
     ui.add_space(4.0);
     egui::Grid::new("tx").num_columns(3).striped(true).spacing([16.0, 4.0]).show(ui, |ui| {
         ui.label(RichText::new("Receiver").weak());
@@ -642,57 +848,91 @@ fn tx_table(ui: &mut Ui, device: &DeviceStatus) {
     });
 }
 
+/// Two sections side by side, or one above the other when the window is
+/// too narrow for both.
+fn pair(ui: &mut Ui, left: impl FnOnce(&mut Ui), right: impl FnOnce(&mut Ui)) {
+    if ui.available_width() >= 640.0 {
+        ui.columns(2, |columns| {
+            left(&mut columns[0]);
+            right(&mut columns[1]);
+        });
+    } else {
+        left(ui);
+        right(ui);
+    }
+}
+
 /// Name and value pairs in two columns.
 fn rows(ui: &mut Ui, id: &str, rows: &[(&str, String)]) {
     egui::Grid::new(id).num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
         for (name, value) in rows {
-            ui.label(RichText::new(*name).weak());
-            ui.label(value);
+            let label = ui.label(RichText::new(*name).weak().size(LABEL_SIZE)).id;
+            ui.label(value).labelled_by(label);
             ui.end_row();
         }
     });
 }
 
 /// A titled group.
-fn section(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
+fn section(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) -> egui::Response {
     ui.add_space(6.0);
-    ui.label(RichText::new(title).strong().size(14.0));
+    let heading = ui.label(RichText::new(title).strong().size(14.0));
     ui.add_space(2.0);
     egui::Frame::group(ui.style()).inner_margin(10.0).corner_radius(8.0).show(ui, |ui| {
         ui.set_width(ui.available_width());
         add(ui);
     });
+    heading
 }
 
-/// A tinted box for news that matters.
-fn notice(ui: &mut Ui, light: Light, add: impl FnOnce(&mut Ui)) {
-    let c = color(light);
+/// A box for news that matters. The colour marks only its border and its
+/// icon: the words keep the theme's text colour, so they read as well in
+/// either theme.
+fn notice(ui: &mut Ui, light: Light, icon: &str, add: impl FnOnce(&mut Ui)) {
+    let c = color(ui, light);
     egui::Frame::new()
-        .fill(c.gamma_multiply(0.15))
-        .stroke(egui::Stroke::new(1.0, c.gamma_multiply(0.7)))
+        .fill(c.gamma_multiply(0.08))
+        .stroke(egui::Stroke::new(1.5, c))
         .corner_radius(8.0)
         .inner_margin(10.0)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            add(ui);
+            ui.horizontal_top(|ui| {
+                ui.label(RichText::new(icon).color(c).strong().size(VALUE_SIZE));
+                ui.vertical(|ui| add(ui));
+            });
         });
     ui.add_space(6.0);
 }
 
-/// A status light with its title and word, and more on hover.
-fn indicator(ui: &mut Ui, title: &str, (light, text): &(Light, String), hover: &str) {
+/// A small outlined tag, such as the show lock in the header.
+fn badge(ui: &mut Ui, text: &str) {
+    egui::Frame::new()
+        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+        .corner_radius(6.0)
+        .inner_margin(vec2(8.0, 3.0))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(LABEL_SIZE));
+        });
+}
+
+/// A status light with its title and word, which do not need the pointer,
+/// and what it means on hover and for VoiceOver.
+fn indicator(ui: &mut Ui, light: &Indicator) -> egui::Response {
     let response = ui
-        .allocate_ui_with_layout(vec2(INDICATOR_WIDTH, 40.0), Layout::top_down(Align::Min), |ui| {
-            ui.label(RichText::new(title).small().weak());
+        .allocate_ui_with_layout(vec2(INDICATOR_WIDTH, 44.0), Layout::top_down(Align::Min), |ui| {
+            ui.set_min_width(INDICATOR_WIDTH);
+            let title = ui.label(RichText::new(light.title).weak().size(LABEL_SIZE)).id;
             ui.horizontal(|ui| {
-                dot(ui, Some(color(*light)));
-                ui.label(RichText::new(text).strong());
+                dot(ui, Some(color(ui, light.light)));
+                let word = ui
+                    .label(RichText::new(&light.word).strong().size(VALUE_SIZE))
+                    .labelled_by(title);
+                describe(ui, &word, (!light.detail.is_empty()).then_some(light.detail.as_str()));
             });
         })
         .response;
-    if !hover.is_empty() {
-        response.on_hover_text(hover);
-    }
+    if light.detail.is_empty() { response } else { response.on_hover_text(&light.detail) }
 }
 
 /// A round light, or its space when `None`.
@@ -705,17 +945,20 @@ fn dot(ui: &mut Ui, color: Option<Color32>) -> egui::Response {
     response
 }
 
-/// macOS's system colours.
-fn color(light: Light) -> Color32 {
-    match light {
-        Light::Green => Color32::from_rgb(52, 199, 89),
-        Light::Amber => Color32::from_rgb(255, 159, 10),
-        Light::Red => Color32::from_rgb(255, 69, 58),
-        Light::Grey => Color32::from_rgb(142, 142, 147),
-    }
+/// A light's colour in the current theme.
+fn color(ui: &Ui, light: Light) -> Color32 {
+    let [r, g, b] = logic::rgb(light, ui.visuals().dark_mode);
+    Color32::from_rgb(r, g, b)
 }
 
 fn style(ctx: &egui::Context) {
+    // Ubuntu, egui's text font, has no arrows ("studio-mac → studio-b"):
+    // Hack, its monospace font, fills them in.
+    let mut fonts = egui::FontDefinitions::default();
+    if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+        family.push("Hack".to_owned());
+    }
+    ctx.set_fonts(fonts);
     ctx.all_styles_mut(|style| {
         style.spacing.item_spacing = vec2(8.0, 6.0);
         // Room for every latency without scrolling the menu.
@@ -723,8 +966,19 @@ fn style(ctx: &egui::Context) {
         style.spacing.scroll = egui::style::ScrollStyle::thin();
         style.spacing.button_padding = vec2(12.0, 4.0);
         style.spacing.interact_size.y = 22.0;
-        if let Some(small) = style.text_styles.get_mut(&egui::TextStyle::Small) {
-            small.size = 11.0;
+        // The backgrounds the colours are checked against.
+        let [r, g, b] = logic::BACKGROUND[usize::from(style.visuals.dark_mode)];
+        style.visuals.panel_fill = Color32::from_rgb(r, g, b);
+        style.visuals.window_fill = Color32::from_rgb(r, g, b);
+        for (text_style, size) in [
+            (egui::TextStyle::Small, LABEL_SIZE - 1.0),
+            (egui::TextStyle::Body, 14.0),
+            (egui::TextStyle::Button, 14.0),
+            (egui::TextStyle::Monospace, 13.0),
+        ] {
+            if let Some(font) = style.text_styles.get_mut(&text_style) {
+                font.size = size;
+            }
         }
     });
 }

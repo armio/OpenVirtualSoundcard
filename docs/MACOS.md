@@ -299,7 +299,7 @@ Subscriptions stay open, so the console can still patch to and from
 OpenVirtualSoundcard, and the app's own changes still apply. A write that
 changes nothing (the latency it already has, say) is not refused.
 
-Turn it on in the app (Settings, **Show lock**), or from a script with
+Turn it on in the app (Settings, **Show lock**, **Lock remote edits**), or from a script with
 `{"op":"apply","change":{"lock_remote_settings":true}}`. The choice is saved
 in the device's state file and survives restarts, like a rename; it replaces
 `[device] lock_remote_settings` (default `false`), which sets it until the
@@ -377,25 +377,40 @@ daemon over its [control socket](#the-control-socket), so it works only for
 an administrator of the Mac, and does not need to stay open: the daemon runs
 without it.
 
-* The header shows the device name and three lights: **Clock** (green when
-  locked to the Dante network, amber while locking or in holdover, red when
-  unlocked), **Driver** (green when Core Audio has loaded the
-  OpenVirtualSoundcard driver, red when it has not or when the driver has
-  failed) and **Audio**:
-  * green **Flowing**: audio can flow, and nothing audible went wrong in the
-    last 30 s;
-  * amber **Dropouts**: audio flows, but something audible happened in the
-    last 30 s (lost or late packets, late output or early input cycles,
-    slips, packets sent without the application's audio): the warnings say
-    what;
-  * amber **Stopped**: the driver holds the audio back (its gate is
-    closed), so inputs and returns are silent, usually for seconds while the
-    clock settles or the engine restarts;
-  * red **Silent**: the driver caught an internal error and is silent until
-    Core Audio restarts. The app shows the command, `sudo killall
-    coreaudiod`, with a button to copy it.
+* The header gives the device name a line of its own, with
+  **Remote edits locked** beside it while the
+  [show lock](#locking-the-settings-for-a-show) is on, and below it four
+  lights, each with its state in words, so that none needs the pointer:
+  * **Clock**: green **Locked** to the Dante network, amber while locking
+    or in holdover, red when unlocked.
+  * **Driver**: green **Ready** when Core Audio has loaded the
+    OpenVirtualSoundcard driver and it is connected, whether or not
+    anything uses it; red **Not connected**, or red **Failed** when the
+    driver caught an internal error and is silent until Core Audio
+    restarts.
+  * **Client**: whether an application plays or records through the
+    device. Grey **None** when none does (a ready device nobody uses is
+    never shown as audio flowing); green **Active** when one does and
+    nothing audible went wrong in the last 30 s; amber **Dropouts** when
+    something audible did (lost or late packets, late output or early
+    input cycles, slips, packets sent without the application's audio):
+    the warnings say what; red **Held back** when the driver's gate is
+    closed while an application plays, so inputs and returns are silent;
+    red **Silent** with a failed driver.
+  * **Receive**: the subscribed receive channels that get audio, as
+    `63/64`; green when all do, amber when some do not, red when none
+    does, grey **None** without subscriptions. The devices receiving this
+    one's outputs are counted apart, in its hover text. The app sees what
+    it sends but not whether it arrives: a console's returns show on the
+    console's meters, or in Dante Controller.
 
-  Hovering over a light says more.
+  Hovering over a light, or VoiceOver, says more. Under the lights, in
+  either tab and however far the page scrolled, a red line says what is
+  failing (a failed driver, a stopped network engine, or the first of the
+  daemon's red warnings), what it affects, and **View diagnostics**, which
+  opens the warnings in Status. An edit in Settings stays as it was while
+  you look. The version of the app and of the daemon are under **About**,
+  at the bottom of Status.
 * **Status** lists the device (interface, address, sample rate, bit depth,
   latency, whether settings from the network are locked), the clock (its
   leader, offset, network delay and rate), the receive channels with what
@@ -416,13 +431,18 @@ without it.
   thread without real-time priority and another device using this one's
   name also warn.
   The changes controllers made or tried to make come last, newest first,
-  for 10 minutes; older ones move to **Earlier**, at the bottom. The header
-  says `settings locked` while the show lock is on.
+  for 10 minutes; older ones move to **Earlier**, near the bottom.
 * **Settings** changes the device name, the network interface, the sample
   rate, the bit depth, the receive and transmit channel counts, the
-  latency and the [show lock](#locking-the-settings-for-a-show). **Apply**
-  sends only what changed, and asks first for anything that interrupts
-  audio or other devices' subscriptions, saying what it does:
+  latency and the [show lock](#locking-the-settings-for-a-show). The form
+  scrolls; a footer under it stays in place with the change under review
+  (`Sample rate: 48 kHz → 96 kHz`), what it cuts (**Inputs and returns
+  stop for 10–20 s.**, and how many receivers that affects), **Revert** and
+  **Apply**. Apply sends only what changed, and asks first for anything
+  that interrupts audio or other devices' subscriptions. The question
+  leads with what stops and for how long; the details and the list of
+  receivers affected scroll, so that even 32 of them leave **Cancel** in
+  view. Cancel has the focus, and Escape or a click outside cancels:
   * A new latency restarts the device's inputs: they stop for about a
     second while it requests its receive flows again. The feeds other
     devices receive from OpenVirtualSoundcard, such as a console's returns,
@@ -435,8 +455,12 @@ without it.
     locks again.
   * A new name applies at once, but subscriptions other devices made to
     OpenVirtualSoundcard's outputs name the old one: they stop resolving
-    until patched again in Dante Controller. The question lists the devices
-    receiving from it now.
+    until patched again in Dante Controller, and a restart does not bring
+    them back. The question lists the devices receiving from it now. Once
+    the name is saved, a line under the header keeps the task in view until
+    you press **Done**: `studio-mac → studio-b. Reconnect console-foh in
+    Dante Controller.`, naming the receivers listed before the change,
+    apart from the news of any restart.
   * The show lock applies at once and interrupts nothing.
 
 Build it with `packaging/macos/build-app.sh`, which needs nothing beyond
